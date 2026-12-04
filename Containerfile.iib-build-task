@@ -14,6 +14,7 @@ ARG OPM_VERSION_1_61_0=v1.61.0
 ARG OPM_VERSION_1_67_0=v1.67.0
 ARG OPM_VERSION_1_69_0=v1.69.0
 ARG OPM_VERSION_1_73_0=v1.73.0
+ARG OPM_VERSION_1_74_0=v1.74.0
 ARG OPM_SHA256_1_26_4=cf94e9dbd58c338e1eed03ca50af847d24724b99b40980812abbe540e8c7ff8e
 ARG OPM_SHA256_1_28_0=e18e5abc8febb63c9dc76db0f33475553d98495465bd2dca81c39dcdbc875c08
 ARG OPM_SHA256_1_40_0=33eb929264a69f31895e1973248b7e97e3b6a862d7ca27f6892e158f79ad6aeb
@@ -25,6 +26,7 @@ ARG OPM_SHA256_1_61_0=c5701ef59e12c930337a9a9363cd44c2a4d9f64f6d4f96513d3511a36f
 ARG OPM_SHA256_1_67_0=dc1e5bd58b17fdb1454f94000193469578dff1ab588ad21ecc4020ea478fc2c8
 ARG OPM_SHA256_1_69_0=5bfa8f734141b4ab33272838ed7829b899630111f8556779ec29634189c5dbc6
 ARG OPM_SHA256_1_73_0=cc0768c3ca915ad1fb72f88ad7cfcb533870fdbb6af83de290b66a5439a28140
+ARG OPM_SHA256_1_74_0=cf1bd699be72e0a4511208afdf45444fc47d21eb2ffed0c204520ff50b5a4691
 ARG ORAS_VERSION="1.2.3"
 
 RUN microdnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=0 install \
@@ -69,6 +71,8 @@ RUN curl -fsSL -o /usr/bin/opm-"${OPM_VERSION_1_26_4}" https://github.com/operat
     echo "${OPM_SHA256_1_69_0}  /usr/bin/opm-${OPM_VERSION_1_69_0}" | sha256sum --check --status && \
     curl -fsSL -o /usr/bin/opm-"${OPM_VERSION_1_73_0}" https://github.com/operator-framework/operator-registry/releases/download/"${OPM_VERSION_1_73_0}"/linux-amd64-opm && \
     echo "${OPM_SHA256_1_73_0}  /usr/bin/opm-${OPM_VERSION_1_73_0}" | sha256sum --check --status && \
+    curl -fsSL -o /usr/bin/opm-"${OPM_VERSION_1_74_0}" https://github.com/operator-framework/operator-registry/releases/download/"${OPM_VERSION_1_74_0}"/linux-amd64-opm && \
+    echo "${OPM_SHA256_1_74_0}  /usr/bin/opm-${OPM_VERSION_1_74_0}" | sha256sum --check --status && \
     curl -s -L -o oras.tar.gz https://github.com/oras-project/oras/releases/download/v"${ORAS_VERSION}"/oras_"${ORAS_VERSION}"_linux_amd64.tar.gz && \
     tar -xzf oras.tar.gz && rm oras.tar.gz && ls -la  && mv oras /usr/bin/oras && chmod +x /usr/bin/oras && \
     chmod +x /usr/bin/opm-*
