@@ -48,6 +48,7 @@ BUNDLED_OPM_VERSIONS = (
     "v1.67.0",
     "v1.69.0",
     "v1.73.0",
+    "v1.74.0",
 )
 DEFAULT_OPM_VERSION = "v1.48.0"
 

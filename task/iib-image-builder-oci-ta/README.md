@@ -58,7 +58,7 @@ Example:
 
 Supported OPM versions are bundled in the task image: `v1.26.4`, `v1.28.0`,
 `v1.40.0`, `v1.44.0`, `v1.48.0`, `v1.50.0`, `v1.57.0`, `v1.61.0`,
-`v1.67.0`, `v1.69.0`, and `v1.73.0`.
+`v1.67.0`, `v1.69.0`, `v1.73.0`, and `v1.74.0`.
 
 ### opm_version normalization
 
