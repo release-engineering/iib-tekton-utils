@@ -731,27 +731,51 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
 
 class TestCreateAndPushManifestList:
     @patch("multi_arch_builder.run_cmd")
-    def test_creates_and_pushes_manifest_for_each_tag(self, mock_run_cmd, builder):
-        """With a commit_sha, two tags should be created and pushed."""
-        builder.config.image_name = "quay.io/org/img:latest"
+    def test_commit_tag_retry_does_not_repeat_the_primary_push(self, mock_run_cmd, builder):
+        image = "registry.example:5000/org/img:v1"
+        builder.config.image_name = image
         builder.config.commit_sha = "abc123"
-        platform_images = [
-            "quay.io/org/img:latest-amd64",
-            "quay.io/org/img:latest-arm64",
-        ]
-        # First call (rm) raises IIBError("Manifest list not found locally.") → tolerated
+        builder.config.skip_opm_cache = True
+        copy_attempts = 0
 
-        def side_effect(cmd, *args, **kwargs):
-            if "rm" in cmd:
-                raise mab.IIBError("Manifest list not found locally.")
-            return ""
+        def run(cmd, *args, **kwargs):
+            nonlocal copy_attempts
+            if cmd[:2] == ["skopeo", "copy"]:
+                copy_attempts += 1
+                if copy_attempts == 1:
+                    raise mab.IIBError("connection reset")
+            return '{"Digest": "sha256:abc"}'
 
-        mock_run_cmd.side_effect = side_effect
-        # Should not raise
-        builder._create_and_push_manifest_list.__wrapped__(builder, platform_images)
+        mock_run_cmd.side_effect = run
+        with (
+            patch.object(builder, "validate_dockerfile", return_value=True),
+            patch.object(builder, "_prepare_system"),
+            patch.object(builder, "_build_image"),
+            patch.object(builder._copy_manifest_to_commit_tag.retry, "sleep") as sleep,
+        ):
+            result = builder.build_all()
 
-        # Expect: for each of 2 tags → rm + create + 2×add + push = 5 calls × 2 = 10
-        assert mock_run_cmd.call_count == 10
+        commands = [call.args[0] for call in mock_run_cmd.call_args_list]
+        pushes = [cmd for cmd in commands if cmd[:3] == ["buildah", "manifest", "push"]]
+        copies = [cmd for cmd in commands if cmd[:2] == ["skopeo", "copy"]]
+        assert len(pushes) == 1
+        assert len(copies) == 2
+        assert (
+            copies[0]
+            == copies[1]
+            == [
+                "skopeo",
+                "copy",
+                "--multi-arch",
+                "index-only",
+                "--preserve-digests",
+                f"docker://{image}",
+                "docker://registry.example:5000/org/img:abc123",
+            ]
+        )
+        assert commands.index(pushes[0]) < commands.index(copies[0])
+        assert result["digest"] == "sha256:abc"
+        sleep.assert_called_once()
 
     @patch("multi_arch_builder.run_cmd")
     def test_removes_existing_manifest_before_creating(self, mock_run_cmd, builder):
