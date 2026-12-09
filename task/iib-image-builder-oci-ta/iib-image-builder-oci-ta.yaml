@@ -30,6 +30,10 @@ spec:
       description: Path to the IIB build metadata JSON file, relative to the build context unless absolute.
       type: string
       default: .iib-build-metadata.json
+    - name: IIB_MANIFEST_PUSH_TIMEOUT_SECONDS
+      description: Maximum duration in seconds of one multi-arch image push attempt.
+      type: string
+      default: "1500"
     - name: IMAGE
       description: Reference of the image buildah will produce.
       type: string
@@ -81,6 +85,8 @@ spec:
         value: $(params.DOCKERFILE)
       - name: IIB_BUILD_METADATA_FILE_PATH
         value: $(params.IIB_BUILD_METADATA_FILE_PATH)
+      - name: IIB_MANIFEST_PUSH_TIMEOUT_SECONDS
+        value: $(params.IIB_MANIFEST_PUSH_TIMEOUT_SECONDS)
       - name: IMAGE
         value: $(params.IMAGE)
       - name: STORAGE_DRIVER
