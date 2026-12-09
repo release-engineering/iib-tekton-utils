@@ -30,6 +30,7 @@ Tekton tasks and supporting tooling for building multi-architecture Operator Ind
 3. Generates an OPM cache from the file-based catalog under `configs/`
 4. Builds container images for each target architecture via `buildah bud`
 5. Creates and pushes a multi-architecture manifest list
+6. Copies the published manifest to the commit tag with `skopeo copy --multi-arch index-only --preserve-digests` when `COMMIT_SHA` is set and differs from the primary tag
 
 Index build settings come from the IIB build metadata file in the source tree. Tekton parameters (`IMAGE`, `COMMIT_SHA`, `CONTEXT`, `DOCKERFILE`, …) control where and how the build runs.
 
@@ -139,7 +140,9 @@ Unit tests for every public function and class in `multi-arch-builder.py`. Exter
 | `TestUpdateCATrust` | Skips when bundle absent, copies and updates when present, re-raises `IIBError` |
 | `TestVerifyImageArchitecture` | Matching arch, mismatched arch → `ExternalServiceError`, missing key skips check, custom `arch_map`, `containers-storage:` scheme in inspect command |
 | `TestBuildImage` | buildah flags (`--override-arch`, `--arch`, `--tls-verify`, etc.), label injection, `BINARY_IMAGE` build arg, context path appended last, `ExternalServiceError` on network failure |
-| `TestCreateAndPushManifestList` | Tag count with and without `commit_sha`, tolerates "Manifest list not found locally", unexpected rm error re-raises, push uses `--all` and `docker://` scheme |
+| `TestBuildAllManifestPublication` | Requires an explicit output tag, skips the copy when both tags match, and keeps the original digest across copy retries without repeating the primary push |
+| `TestCopyManifestToCommitTag` | Retries transient Skopeo errors and stops on permanent errors |
+| `TestCreateAndPushManifestList` | Requires a digest from Buildah, handles missing or failed local manifest removal, and pushes all architectures via `docker://` |
 | `TestResolveIibBuildMetadataPath` | Absolute vs relative metadata path resolution |
 | `TestLoadIibBuildMetadata` | Valid JSON load, missing file, invalid JSON, non-object root |
 | `TestOpmVersionFromMetadata` | Normalization of `opm-` prefix |

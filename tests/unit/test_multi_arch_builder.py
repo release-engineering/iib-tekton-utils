@@ -726,11 +726,11 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
 
 
 # ---------------------------------------------------------------------------
-# MultiArchBuilder._create_and_push_manifest_list
+# MultiArchBuilder.build_all — manifest publication
 # ---------------------------------------------------------------------------
 
 
-class TestCreateAndPushManifestList:
+class TestBuildAllManifestPublication:
     @pytest.mark.parametrize(
         "image",
         [
@@ -816,6 +816,36 @@ class TestCreateAndPushManifestList:
         assert result["digest"] == pushed_digest
         sleep.assert_called_once()
 
+    def test_skips_commit_copy_when_primary_tag_matches_commit_sha(self, builder):
+        builder.config.image_name = "quay.io/org/img:abc123"
+        builder.config.commit_sha = "abc123"
+        builder.config.skip_opm_cache = True
+        pushed_digest = "sha256:" + "a" * 64
+
+        with (
+            patch.object(builder, "validate_dockerfile", return_value=True),
+            patch.object(builder, "_prepare_system"),
+            patch.object(builder, "_build_image"),
+            patch.object(
+                builder, "_create_and_push_manifest_list", return_value=pushed_digest
+            ) as push,
+            patch.object(builder, "_copy_manifest_to_commit_tag") as copy,
+        ):
+            result = builder.build_all()
+
+        push.assert_called_once_with(
+            ["quay.io/org/img:abc123-amd64", "quay.io/org/img:abc123-arm64"]
+        )
+        copy.assert_not_called()
+        assert result["digest"] == pushed_digest
+
+
+# ---------------------------------------------------------------------------
+# MultiArchBuilder._copy_manifest_to_commit_tag
+# ---------------------------------------------------------------------------
+
+
+class TestCopyManifestToCommitTag:
     @pytest.mark.parametrize(
         "stderr",
         [
@@ -862,6 +892,13 @@ class TestCreateAndPushManifestList:
         mock_subprocess_run.assert_called_once()
         sleep.assert_not_called()
 
+
+# ---------------------------------------------------------------------------
+# MultiArchBuilder._create_and_push_manifest_list
+# ---------------------------------------------------------------------------
+
+
+class TestCreateAndPushManifestList:
     @patch("multi_arch_builder.run_cmd", return_value="")
     def test_requires_a_digest_reported_by_buildah(self, mock_run_cmd, builder):
         with pytest.raises(mab.IIBError, match="did not return a readable manifest digest"):

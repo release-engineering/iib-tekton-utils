@@ -605,12 +605,20 @@ class MultiArchBuilder:
     @retry(
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,
-        retry=retry_if_exception_type((IIBError, ExternalServiceError)),
+        retry=retry_if_exception_type(IIBError),
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=2),
     )
     def _create_and_push_manifest_list(self, platform_images: list[str]) -> str:
-        """Publish the primary output and return the digest reported by Buildah."""
+        """
+        Publish the primary image and its architecture-specific manifests.
+
+        :param list platform_images: Local image names for the target architectures.
+        :return: Digest of the multi-architecture manifest reported by Buildah.
+        :rtype: str
+        :raises IIBError: If manifest creation or publication fails, or the digest is invalid.
+        :raises ExternalServiceError: If Buildah reports a registry or network failure.
+        """
         manifest_cmd = ["buildah", "manifest"]
         image = self.config.image_name
         try:
@@ -663,9 +671,18 @@ class MultiArchBuilder:
         return digest
 
     @retry_transient_errors
-    def _copy_manifest_to_commit_tag(self, source_image: str, commit_image: str) -> None:
-        """Copy the digest-pinned index within the same repository."""
-        logger.info("Copying manifest list to %s", commit_image)
+    def _copy_manifest_to_commit_tag(
+        self, source_pull_spec: str, destination_pull_spec: str
+    ) -> None:
+        """
+        Copy the published multi-architecture manifest to the commit tag.
+
+        :param str source_pull_spec: Digest-pinned reference to the published manifest.
+        :param str destination_pull_spec: Commit-tagged reference in the same repository.
+        :raises IIBError: If the copy fails with a non-retryable error.
+        :raises ExternalServiceError: If transient registry or network errors exhaust retries.
+        """
+        logger.info("Copying manifest list to %s", destination_pull_spec)
         run_cmd(
             [
                 "skopeo",
@@ -673,10 +690,10 @@ class MultiArchBuilder:
                 "--multi-arch",
                 "index-only",
                 "--preserve-digests",
-                f"docker://{source_image}",
-                f"docker://{commit_image}",
+                f"docker://{source_pull_spec}",
+                f"docker://{destination_pull_spec}",
             ],
-            exc_msg=f"Failed to copy the manifest list to {commit_image}",
+            exc_msg=f"Failed to copy the manifest list to {destination_pull_spec}",
         )
 
     def build_all(self, ca_bundle_path: str | None = None) -> dict[str, Any]:
