@@ -112,7 +112,7 @@ spec:
           readOnly: true
           subPath: ca-bundle.crt
     - name: build-multi-arch
-      image: quay.io/exd-guild-hello-operator/iib-build-task:latest
+      image: quay.io/exd-guild-hello-operator/iib-build-task:latest@sha256:afc09ca2da970b0aa284fee8752d244bacacf0b309249426e12688c5bb42dd95
       computeResources:
         limits:
           memory: 15Gi
