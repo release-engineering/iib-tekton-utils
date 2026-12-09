@@ -9,6 +9,7 @@ filename contains a hyphen) and registered in sys.modules as
 import json
 import os
 import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import multi_arch_builder as mab
@@ -571,7 +572,7 @@ class TestBuildAllNormalizesConfigsPermissions:
             (cache_dir / "digest").write_text("abc")
 
         mock_gen_cache.side_effect = capture_modes
-        mock_run_cmd.return_value = '{"Digest": "sha256:abc"}'
+        mock_manifest.return_value = "sha256:" + "a" * 64
 
         umask_before = os.umask(0o022)
         os.umask(umask_before)
@@ -633,7 +634,7 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
             skip_opm_cache=True,
         )
         builder = mab.MultiArchBuilder(cfg)
-        mock_run_cmd.return_value = '{"Digest": "sha256:abc"}'
+        mock_manifest.return_value = "sha256:" + "a" * 64
 
         builder.build_all()
 
@@ -670,7 +671,7 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
             skip_opm_cache=True,
         )
         builder = mab.MultiArchBuilder(cfg)
-        mock_run_cmd.return_value = '{"Digest": "sha256:abc"}'
+        mock_manifest.return_value = "sha256:" + "a" * 64
 
         builder.build_all()
 
@@ -717,7 +718,7 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
             (cache_dir / "packages.json").write_text("{}")
 
         mock_gen_cache.side_effect = populate_cache
-        mock_run_cmd.return_value = '{"Digest": "sha256:abc"}'
+        mock_manifest.return_value = "sha256:" + "a" * 64
 
         builder.build_all()
 
@@ -731,20 +732,31 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
 
 class TestCreateAndPushManifestList:
     @patch("multi_arch_builder.run_cmd")
-    def test_commit_tag_retry_does_not_repeat_the_primary_push(self, mock_run_cmd, builder):
-        image = "registry.example:5000/org/img:v1"
-        builder.config.image_name = image
+    def test_commit_tag_retry_keeps_pushed_digest_when_primary_tag_changes(
+        self, mock_run_cmd, builder
+    ):
+        repo = "registry.example:5000/org/img"
+        builder.config.image_name = f"{repo}:v1"
         builder.config.commit_sha = "abc123"
         builder.config.skip_opm_cache = True
-        copy_attempts = 0
+        pushed_digest = "sha256:" + "a" * 64
+        registry_tags = {}
+        copied_digests = []
 
         def run(cmd, *args, **kwargs):
-            nonlocal copy_attempts
+            if cmd[:3] == ["buildah", "manifest", "push"]:
+                digest_path = Path(cmd[cmd.index("--digestfile") + 1])
+                digest_path.write_text(pushed_digest + "\n", encoding="ascii")
+                registry_tags[cmd[-1]] = pushed_digest
             if cmd[:2] == ["skopeo", "copy"]:
-                copy_attempts += 1
-                if copy_attempts == 1:
+                source, target = cmd[-2:]
+                digest = registry_tags[source] if "@" not in source else source.split("@")[1]
+                copied_digests.append(digest)
+                if len(copied_digests) == 1:
+                    registry_tags[f"docker://{repo}:v1"] = "sha256:" + "b" * 64
                     raise mab.IIBError("connection reset")
-            return '{"Digest": "sha256:abc"}'
+                registry_tags[target] = digest
+            return ""
 
         mock_run_cmd.side_effect = run
         with (
@@ -759,23 +771,31 @@ class TestCreateAndPushManifestList:
         pushes = [cmd for cmd in commands if cmd[:3] == ["buildah", "manifest", "push"]]
         copies = [cmd for cmd in commands if cmd[:2] == ["skopeo", "copy"]]
         assert len(pushes) == 1
-        assert len(copies) == 2
         assert (
-            copies[0]
-            == copies[1]
+            copies
             == [
-                "skopeo",
-                "copy",
-                "--multi-arch",
-                "index-only",
-                "--preserve-digests",
-                f"docker://{image}",
-                "docker://registry.example:5000/org/img:abc123",
+                [
+                    "skopeo",
+                    "copy",
+                    "--multi-arch",
+                    "index-only",
+                    "--preserve-digests",
+                    f"docker://{repo}@{pushed_digest}",
+                    f"docker://{repo}:abc123",
+                ]
             ]
+            * 2
         )
         assert commands.index(pushes[0]) < commands.index(copies[0])
-        assert result["digest"] == "sha256:abc"
+        assert copied_digests == [pushed_digest, pushed_digest]
+        assert registry_tags[f"docker://{repo}:abc123"] == pushed_digest
+        assert result["digest"] == pushed_digest
         sleep.assert_called_once()
+
+    @patch("multi_arch_builder.run_cmd", return_value="")
+    def test_requires_a_digest_reported_by_buildah(self, mock_run_cmd, builder):
+        with pytest.raises(mab.IIBError, match="did not return a readable manifest digest"):
+            builder._create_and_push_manifest_list.__wrapped__(builder, [])
 
     @patch("multi_arch_builder.run_cmd")
     def test_removes_existing_manifest_before_creating(self, mock_run_cmd, builder):
@@ -785,6 +805,8 @@ class TestCreateAndPushManifestList:
         rm_attempted = []
 
         def side_effect(cmd, *args, **kwargs):
+            if "--digestfile" in cmd:
+                Path(cmd[cmd.index("--digestfile") + 1]).write_text("sha256:" + "a" * 64)
             if "rm" in cmd:
                 rm_attempted.append(True)
                 raise mab.IIBError("Manifest list not found locally.")
@@ -822,6 +844,7 @@ class TestCreateAndPushManifestList:
         def side_effect(cmd, *args, **kwargs):
             if "push" in cmd:
                 push_cmds.append(cmd)
+                Path(cmd[cmd.index("--digestfile") + 1]).write_text("sha256:" + "a" * 64)
             if "rm" in cmd:
                 raise mab.IIBError("Manifest list not found locally.")
             return ""

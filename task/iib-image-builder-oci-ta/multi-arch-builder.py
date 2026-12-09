@@ -16,6 +16,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from tenacity import (
@@ -593,8 +594,8 @@ class MultiArchBuilder:
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=2),
     )
-    def _create_and_push_manifest_list(self, platform_images: list[str]) -> None:
-        """Publish the primary output with its architecture images."""
+    def _create_and_push_manifest_list(self, platform_images: list[str]) -> str:
+        """Publish the primary output and return the digest reported by Buildah."""
         manifest_cmd = ["buildah", "manifest"]
         image = self.config.image_name
         try:
@@ -618,19 +619,33 @@ class MultiArchBuilder:
             )
 
         logger.info("Pushing manifest list %s", image)
-        run_cmd(
-            [
-                *manifest_cmd,
-                "push",
-                "--all",
-                "--format",
-                "v2s2",
-                "--tls-verify=true",
-                image,
-                f"docker://{image}",
-            ],
-            exc_msg=f"Failed to push the manifest list to {image}",
-        )
+        with TemporaryDirectory() as directory:
+            digest_path = Path(directory) / "manifest-digest"
+            run_cmd(
+                [
+                    *manifest_cmd,
+                    "push",
+                    "--all",
+                    "--format",
+                    "v2s2",
+                    "--tls-verify=true",
+                    "--digestfile",
+                    str(digest_path),
+                    image,
+                    f"docker://{image}",
+                ],
+                exc_msg=f"Failed to push the manifest list to {image}",
+            )
+            try:
+                digest = digest_path.read_text(encoding="ascii").strip()
+            except (OSError, UnicodeError) as exc:
+                raise IIBError(
+                    f"Buildah did not return a readable manifest digest for {image}"
+                ) from exc
+
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise IIBError(f"Buildah returned an invalid manifest digest for {image}")
+        return digest
 
     @retry(
         before_sleep=before_sleep_log(logger, logging.WARNING),
@@ -639,8 +654,8 @@ class MultiArchBuilder:
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=2),
     )
-    def _copy_manifest_to_commit_tag(self, image: str, commit_image: str) -> None:
-        """Copy the published index within the same repository."""
+    def _copy_manifest_to_commit_tag(self, source_image: str, commit_image: str) -> None:
+        """Copy the digest-pinned index within the same repository."""
         logger.info("Copying manifest list to %s", commit_image)
         run_cmd(
             [
@@ -649,7 +664,7 @@ class MultiArchBuilder:
                 "--multi-arch",
                 "index-only",
                 "--preserve-digests",
-                f"docker://{image}",
+                f"docker://{source_image}",
                 f"docker://{commit_image}",
             ],
             exc_msg=f"Failed to copy the manifest list to {commit_image}",
@@ -751,20 +766,12 @@ class MultiArchBuilder:
         # Create and push manifest
         logger.info("Creating and pushing multi-arch manifest")
 
-        # Create and push manifest list
-        self._create_and_push_manifest_list(platform_images)
-
+        digest = self._create_and_push_manifest_list(platform_images)
         repo, _, tag = self.config.image_name.rpartition(":")
         if self.config.commit_sha and self.config.commit_sha != tag:
             self._copy_manifest_to_commit_tag(
-                self.config.image_name, f"{repo}:{self.config.commit_sha}"
+                f"{repo}@{digest}", f"{repo}:{self.config.commit_sha}"
             )
-
-        # Get manifest digest
-        inspect_cmd = ["skopeo", "inspect", "--no-tags", f"docker://{self.config.image_name}"]
-        result = run_cmd(inspect_cmd, {"timeout": 60}, "inspect manifest failed")
-        manifest_data = json.loads(result)
-        digest = manifest_data.get("Digest", "")
 
         results = {
             "image_name": self.config.image_name,
