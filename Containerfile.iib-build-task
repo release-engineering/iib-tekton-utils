@@ -28,6 +28,7 @@ ARG OPM_SHA256_1_69_0=5bfa8f734141b4ab33272838ed7829b899630111f8556779ec29634189
 ARG OPM_SHA256_1_73_0=cc0768c3ca915ad1fb72f88ad7cfcb533870fdbb6af83de290b66a5439a28140
 ARG OPM_SHA256_1_74_0=cf1bd699be72e0a4511208afdf45444fc47d21eb2ffed0c204520ff50b5a4691
 ARG ORAS_VERSION="1.2.3"
+ARG ORAS_SHA256=b4efc97a91f471f323f193ea4b4d63d8ff443ca3aab514151a30751330852827
 
 RUN microdnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=0 install \
     findutils \
@@ -73,7 +74,8 @@ RUN curl -fsSL -o /usr/bin/opm-"${OPM_VERSION_1_26_4}" https://github.com/operat
     echo "${OPM_SHA256_1_73_0}  /usr/bin/opm-${OPM_VERSION_1_73_0}" | sha256sum --check --status && \
     curl -fsSL -o /usr/bin/opm-"${OPM_VERSION_1_74_0}" https://github.com/operator-framework/operator-registry/releases/download/"${OPM_VERSION_1_74_0}"/linux-amd64-opm && \
     echo "${OPM_SHA256_1_74_0}  /usr/bin/opm-${OPM_VERSION_1_74_0}" | sha256sum --check --status && \
-    curl -s -L -o oras.tar.gz https://github.com/oras-project/oras/releases/download/v"${ORAS_VERSION}"/oras_"${ORAS_VERSION}"_linux_amd64.tar.gz && \
+    curl -fsSL -o oras.tar.gz https://github.com/oras-project/oras/releases/download/v"${ORAS_VERSION}"/oras_"${ORAS_VERSION}"_linux_amd64.tar.gz && \
+    echo "${ORAS_SHA256}  oras.tar.gz" | sha256sum --check --status && \
     tar -xzf oras.tar.gz && rm oras.tar.gz && ls -la  && mv oras /usr/bin/oras && chmod +x /usr/bin/oras && \
     chmod +x /usr/bin/opm-*
 
