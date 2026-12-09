@@ -31,7 +31,7 @@ spec:
       type: string
       default: .iib-build-metadata.json
     - name: IMAGE
-      description: Reference of the image buildah will produce.
+      description: Tagged repository reference for the image Buildah will produce.
       type: string
     - name: SOURCE_ARTIFACT
       description: The Trusted Artifact URI pointing to the artifact with the application source code.

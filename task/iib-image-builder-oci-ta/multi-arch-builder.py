@@ -689,6 +689,10 @@ class MultiArchBuilder:
         :raises IIBError: if the build process fails
         :raises RuntimeError: if Dockerfile validation fails
         """
+        repo, _, tag = self.config.image_name.rpartition(":")
+        if not repo or "@" in repo or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", tag):
+            raise IIBError("IMAGE must be a repository reference with an explicit tag")
+
         logger.info("Starting multi-architecture build")
 
         # Validate Dockerfile exists
@@ -776,7 +780,6 @@ class MultiArchBuilder:
         logger.info("Creating and pushing multi-arch manifest")
 
         digest = self._create_and_push_manifest_list(platform_images)
-        repo, _, tag = self.config.image_name.rpartition(":")
         if self.config.commit_sha and self.config.commit_sha != tag:
             self._copy_manifest_to_commit_tag(
                 f"{repo}@{digest}", f"{repo}:{self.config.commit_sha}"

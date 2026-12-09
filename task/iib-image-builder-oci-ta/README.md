@@ -78,7 +78,7 @@ IIB often writes `"opm"` when no OCP-to-OPM mapping is configured. The task imag
 
 | Name | Description | Default | Required |
 |---|---|---|---|
-| `IMAGE` | Image reference buildah will push | — | yes |
+| `IMAGE` | Image reference with an explicit tag that Buildah will push | — | yes |
 | `SOURCE_ARTIFACT` | Trusted Artifact URI with application source | — | yes |
 | `COMMIT_SHA` | Commit SHA; added as an extra manifest tag when set | `""` | yes at runtime* |
 | `CONTEXT` | Build context directory (relative to extracted source) | `.` | no |

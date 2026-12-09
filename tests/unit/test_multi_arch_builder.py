@@ -731,6 +731,28 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
 
 
 class TestCreateAndPushManifestList:
+    @pytest.mark.parametrize(
+        "image",
+        [
+            "quay.io/org/img",
+            "registry.example:5000/org/img",
+            "quay.io/org/img:",
+            ":latest",
+            "quay.io/org/img@sha256:" + "a" * 64,
+        ],
+    )
+    @patch("multi_arch_builder.run_cmd")
+    def test_rejects_image_without_explicit_tag_before_running_commands(
+        self, mock_run_cmd, builder, image
+    ):
+        builder.config.image_name = image
+        builder.config.commit_sha = "abc123"
+
+        with pytest.raises(mab.IIBError, match="IMAGE must be .* with an explicit tag"):
+            builder.build_all()
+
+        mock_run_cmd.assert_not_called()
+
     @patch("subprocess.run")
     def test_commit_tag_retry_keeps_pushed_digest_when_primary_tag_changes(
         self, mock_subprocess_run, builder
