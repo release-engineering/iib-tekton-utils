@@ -16,6 +16,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from tenacity import (
@@ -63,6 +64,15 @@ class IIBError(IIBBaseException):
 
 class ExternalServiceError(IIBBaseException):
     """Exception for external service errors."""
+
+
+retry_transient_errors = retry(
+    before_sleep=before_sleep_log(logger, logging.WARNING),
+    reraise=True,
+    retry=retry_if_exception_type(ExternalServiceError),
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=2),
+)
 
 
 def _regex_reverse_search(
@@ -143,6 +153,18 @@ def run_cmd(
                 match = _regex_reverse_search(regex, response)
                 if match:
                     raise ExternalServiceError(f"{exc_msg}: {': '.join(match.groups()).strip()}")
+
+        elif cmd[:2] == ["skopeo", "copy"]:
+            network_error = _regex_reverse_search(
+                r".*((?:connection (?:reset by peer|refused)|use of closed network connection|"
+                r"broken pipe|i/o timeout|context deadline exceeded|TLS handshake timeout|"
+                r"temporary failure in name resolution|"
+                r"(?:: |^)(?:unexpected )?EOF(?=\"?\s*$)|"
+                r"(?:HTTP status(?: code)?|status code):?\s+(?:429|5[0-9]{2})\b).*)",
+                response,
+            )
+            if network_error:
+                raise ExternalServiceError(f"{exc_msg}: {network_error.group(1).strip()}")
 
         raise IIBError(exc_msg)
 
@@ -489,13 +511,7 @@ class MultiArchBuilder:
             logger.error(f"✗ Failed to prepare system: {e}")
             raise
 
-    @retry(
-        before_sleep=before_sleep_log(logger, logging.WARNING),
-        reraise=True,
-        retry=retry_if_exception_type(ExternalServiceError),
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=2),
-    )
+    @retry_transient_errors
     def _build_image(self, arch: str, destination: str) -> None:
         """
         Build the index image for the specified architecture.
@@ -593,68 +609,92 @@ class MultiArchBuilder:
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=2),
     )
-    def _create_and_push_manifest_list(
-        self,
-        platform_images: list[str],
-    ) -> None:
+    def _create_and_push_manifest_list(self, platform_images: list[str]) -> str:
         """
-        Create and push the manifest list to the configured registry.
+        Publish the primary image and its architecture-specific manifests.
 
-        :param list platform_images: list of platform-specific image names
-        :raises IIBError: if creating or pushing the manifest list fails
+        :param list platform_images: Local image names for the target architectures.
+        :return: Digest of the multi-architecture manifest reported by Buildah.
+        :rtype: str
+        :raises IIBError: If manifest creation or publication fails, or the digest is invalid.
+        :raises ExternalServiceError: If Buildah reports a registry or network failure.
         """
-        buildah_manifest_cmd = ["buildah", "manifest"]
-        image_name_repo, image_name_tag = self.config.image_name.split(":", 1)
-        # Initialize _tags with the output image tag
-        _tags = [image_name_tag]
-        if self.config.commit_sha:
-            _tags.append(self.config.commit_sha)
-
-        output_pull_specs = []
-        for tag in _tags:
-            output_pull_spec = f"{image_name_repo}:{tag}"
-            output_pull_specs.append(output_pull_spec)
-            try:
-                run_cmd(
-                    buildah_manifest_cmd + ["rm", output_pull_spec],
-                    exc_msg=(
-                        f"Failed to remove local manifest list. {output_pull_spec} does not exist"
-                    ),
-                )
-            except IIBError as e:
-                error_msg = str(e)
-                if "Manifest list not found locally." not in error_msg:
-                    raise IIBError(f"Error removing local manifest list: {error_msg}")
-                logger.debug(
-                    "Manifest list cannot be removed. No manifest list %s found", output_pull_spec
-                )
-            logger.info("Creating the manifest list %s locally", output_pull_spec)
+        manifest_cmd = ["buildah", "manifest"]
+        image = self.config.image_name
+        try:
             run_cmd(
-                buildah_manifest_cmd + ["create", output_pull_spec],
-                exc_msg=f"Failed to create the manifest list locally: {output_pull_spec}",
+                [*manifest_cmd, "rm", image],
+                exc_msg=f"Failed to remove local manifest list {image}",
             )
-            for arch_image in platform_images:
-                run_cmd(
-                    buildah_manifest_cmd + ["add", output_pull_spec, arch_image],
-                    exc_msg=(
-                        f"Failed to add {arch_image} to the local manifest list: {output_pull_spec}"
-                    ),
-                )
+        except IIBError as exc:
+            if str(exc) != "Manifest list not found locally.":
+                raise IIBError(f"Error removing local manifest list: {exc}") from exc
 
-            logger.debug("Pushing manifest list %s", output_pull_spec)
+        logger.info("Creating the manifest list %s locally", image)
+        run_cmd(
+            [*manifest_cmd, "create", image],
+            exc_msg=f"Failed to create the manifest list locally: {image}",
+        )
+        for arch_image in platform_images:
             run_cmd(
-                buildah_manifest_cmd
-                + [
+                [*manifest_cmd, "add", image, arch_image],
+                exc_msg=f"Failed to add {arch_image} to the local manifest list: {image}",
+            )
+
+        logger.info("Pushing manifest list %s", image)
+        with TemporaryDirectory() as directory:
+            digest_path = Path(directory) / "manifest-digest"
+            run_cmd(
+                [
+                    *manifest_cmd,
                     "push",
                     "--all",
                     "--format",
                     "v2s2",
                     "--tls-verify=true",
-                    output_pull_spec,
-                    f"docker://{output_pull_spec}",
+                    "--digestfile",
+                    str(digest_path),
+                    image,
+                    f"docker://{image}",
                 ],
-                exc_msg=f"Failed to push the manifest list to {output_pull_spec}",
+                exc_msg=f"Failed to push the manifest list to {image}",
             )
+            try:
+                digest = digest_path.read_text(encoding="ascii").strip()
+            except (OSError, UnicodeError) as exc:
+                raise IIBError(
+                    f"Buildah did not return a readable manifest digest for {image}"
+                ) from exc
+
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise IIBError(f"Buildah returned an invalid manifest digest for {image}")
+        return digest
+
+    @retry_transient_errors
+    def _copy_manifest_to_commit_tag(
+        self, source_pull_spec: str, destination_pull_spec: str
+    ) -> None:
+        """
+        Copy the published multi-architecture manifest to the commit tag.
+
+        :param str source_pull_spec: Digest-pinned reference to the published manifest.
+        :param str destination_pull_spec: Commit-tagged reference in the same repository.
+        :raises IIBError: If the copy fails with a non-retryable error.
+        :raises ExternalServiceError: If transient registry or network errors exhaust retries.
+        """
+        logger.info("Copying manifest list to %s", destination_pull_spec)
+        run_cmd(
+            [
+                "skopeo",
+                "copy",
+                "--multi-arch",
+                "index-only",
+                "--preserve-digests",
+                f"docker://{source_pull_spec}",
+                f"docker://{destination_pull_spec}",
+            ],
+            exc_msg=f"Failed to copy the manifest list to {destination_pull_spec}",
+        )
 
     def build_all(self, ca_bundle_path: str | None = None) -> dict[str, Any]:
         """
@@ -666,6 +706,10 @@ class MultiArchBuilder:
         :raises IIBError: if the build process fails
         :raises RuntimeError: if Dockerfile validation fails
         """
+        repo, _, tag = self.config.image_name.rpartition(":")
+        if not repo or "@" in repo or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", tag):
+            raise IIBError("IMAGE must be a repository reference with an explicit tag")
+
         logger.info("Starting multi-architecture build")
 
         # Validate Dockerfile exists
@@ -752,14 +796,11 @@ class MultiArchBuilder:
         # Create and push manifest
         logger.info("Creating and pushing multi-arch manifest")
 
-        # Create and push manifest list
-        self._create_and_push_manifest_list(platform_images)
-
-        # Get manifest digest
-        inspect_cmd = ["skopeo", "inspect", "--no-tags", f"docker://{self.config.image_name}"]
-        result = run_cmd(inspect_cmd, {"timeout": 60}, "inspect manifest failed")
-        manifest_data = json.loads(result)
-        digest = manifest_data.get("Digest", "")
+        digest = self._create_and_push_manifest_list(platform_images)
+        if self.config.commit_sha and self.config.commit_sha != tag:
+            self._copy_manifest_to_commit_tag(
+                f"{repo}@{digest}", f"{repo}:{self.config.commit_sha}"
+            )
 
         results = {
             "image_name": self.config.image_name,

@@ -9,6 +9,7 @@ filename contains a hyphen) and registered in sys.modules as
 import json
 import os
 import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import multi_arch_builder as mab
@@ -571,7 +572,7 @@ class TestBuildAllNormalizesConfigsPermissions:
             (cache_dir / "digest").write_text("abc")
 
         mock_gen_cache.side_effect = capture_modes
-        mock_run_cmd.return_value = '{"Digest": "sha256:abc"}'
+        mock_manifest.return_value = "sha256:" + "a" * 64
 
         umask_before = os.umask(0o022)
         os.umask(umask_before)
@@ -633,7 +634,7 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
             skip_opm_cache=True,
         )
         builder = mab.MultiArchBuilder(cfg)
-        mock_run_cmd.return_value = '{"Digest": "sha256:abc"}'
+        mock_manifest.return_value = "sha256:" + "a" * 64
 
         builder.build_all()
 
@@ -670,7 +671,7 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
             skip_opm_cache=True,
         )
         builder = mab.MultiArchBuilder(cfg)
-        mock_run_cmd.return_value = '{"Digest": "sha256:abc"}'
+        mock_manifest.return_value = "sha256:" + "a" * 64
 
         builder.build_all()
 
@@ -717,11 +718,179 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
             (cache_dir / "packages.json").write_text("{}")
 
         mock_gen_cache.side_effect = populate_cache
-        mock_run_cmd.return_value = '{"Digest": "sha256:abc"}'
+        mock_manifest.return_value = "sha256:" + "a" * 64
 
         builder.build_all()
 
         mock_gen_cache.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# MultiArchBuilder.build_all — manifest publication
+# ---------------------------------------------------------------------------
+
+
+class TestBuildAllManifestPublication:
+    @pytest.mark.parametrize(
+        "image",
+        [
+            "quay.io/org/img",
+            "registry.example:5000/org/img",
+            "quay.io/org/img:",
+            ":latest",
+            "quay.io/org/img@sha256:" + "a" * 64,
+        ],
+    )
+    @patch("multi_arch_builder.run_cmd")
+    def test_rejects_image_without_explicit_tag_before_running_commands(
+        self, mock_run_cmd, builder, image
+    ):
+        builder.config.image_name = image
+        builder.config.commit_sha = "abc123"
+
+        with pytest.raises(mab.IIBError, match="IMAGE must be .* with an explicit tag"):
+            builder.build_all()
+
+        mock_run_cmd.assert_not_called()
+
+    @patch("subprocess.run")
+    def test_commit_tag_retry_keeps_pushed_digest_when_primary_tag_changes(
+        self, mock_subprocess_run, builder
+    ):
+        repo = "registry.example:5000/org/img"
+        builder.config.image_name = f"{repo}:v1"
+        builder.config.commit_sha = "abc123"
+        builder.config.skip_opm_cache = True
+        pushed_digest = "sha256:" + "a" * 64
+        registry_tags = {}
+        copied_digests = []
+
+        def run(cmd, *args, **kwargs):
+            if cmd[:3] == ["buildah", "manifest", "push"]:
+                digest_path = Path(cmd[cmd.index("--digestfile") + 1])
+                digest_path.write_text(pushed_digest + "\n", encoding="ascii")
+                registry_tags[cmd[-1]] = pushed_digest
+            if cmd[:2] == ["skopeo", "copy"]:
+                source, target = cmd[-2:]
+                digest = registry_tags[source] if "@" not in source else source.split("@")[1]
+                copied_digests.append(digest)
+                if len(copied_digests) == 1:
+                    registry_tags[f"docker://{repo}:v1"] = "sha256:" + "b" * 64
+                    return _make_completed_process(
+                        returncode=1, stderr='level=fatal msg="writing manifest: unexpected EOF"'
+                    )
+                registry_tags[target] = digest
+            return _make_completed_process()
+
+        mock_subprocess_run.side_effect = run
+        with (
+            patch.object(builder, "validate_dockerfile", return_value=True),
+            patch.object(builder, "_prepare_system"),
+            patch.object(builder, "_build_image"),
+            patch.object(builder._copy_manifest_to_commit_tag.retry, "sleep") as sleep,
+        ):
+            result = builder.build_all()
+
+        commands = [call.args[0] for call in mock_subprocess_run.call_args_list]
+        pushes = [cmd for cmd in commands if cmd[:3] == ["buildah", "manifest", "push"]]
+        copies = [cmd for cmd in commands if cmd[:2] == ["skopeo", "copy"]]
+        assert len(pushes) == 1
+        assert (
+            copies
+            == [
+                [
+                    "skopeo",
+                    "copy",
+                    "--multi-arch",
+                    "index-only",
+                    "--preserve-digests",
+                    f"docker://{repo}@{pushed_digest}",
+                    f"docker://{repo}:abc123",
+                ]
+            ]
+            * 2
+        )
+        assert commands.index(pushes[0]) < commands.index(copies[0])
+        assert copied_digests == [pushed_digest, pushed_digest]
+        assert registry_tags[f"docker://{repo}:abc123"] == pushed_digest
+        assert result["digest"] == pushed_digest
+        sleep.assert_called_once()
+
+    def test_skips_commit_copy_when_primary_tag_matches_commit_sha(self, builder):
+        builder.config.image_name = "quay.io/org/img:abc123"
+        builder.config.commit_sha = "abc123"
+        builder.config.skip_opm_cache = True
+        pushed_digest = "sha256:" + "a" * 64
+
+        with (
+            patch.object(builder, "validate_dockerfile", return_value=True),
+            patch.object(builder, "_prepare_system"),
+            patch.object(builder, "_build_image"),
+            patch.object(
+                builder, "_create_and_push_manifest_list", return_value=pushed_digest
+            ) as push,
+            patch.object(builder, "_copy_manifest_to_commit_tag") as copy,
+        ):
+            result = builder.build_all()
+
+        push.assert_called_once_with(
+            ["quay.io/org/img:abc123-amd64", "quay.io/org/img:abc123-arm64"]
+        )
+        copy.assert_not_called()
+        assert result["digest"] == pushed_digest
+
+
+# ---------------------------------------------------------------------------
+# MultiArchBuilder._copy_manifest_to_commit_tag
+# ---------------------------------------------------------------------------
+
+
+class TestCopyManifestToCommitTag:
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            "writing manifest: use of closed network connection",
+            "reading manifest: read tcp: connection reset by peer",
+            "pinging container registry: context deadline exceeded",
+            "received unexpected HTTP status: 503 Service Unavailable",
+            "received unexpected HTTP status: 429 Too Many Requests",
+        ],
+    )
+    @patch("subprocess.run")
+    def test_retries_transient_skopeo_copy_failures(self, mock_subprocess_run, builder, stderr):
+        mock_subprocess_run.side_effect = [
+            _make_completed_process(returncode=1, stderr=stderr),
+            _make_completed_process(),
+        ]
+        with patch.object(builder._copy_manifest_to_commit_tag.retry, "sleep") as sleep:
+            builder._copy_manifest_to_commit_tag(
+                "quay.io/org/img@sha256:abc", "quay.io/org/img:sha"
+            )
+        assert mock_subprocess_run.call_count == 2
+        sleep.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            "writing manifest: unauthorized: access denied",
+            "reading manifest: manifest unknown",
+            "Copying this image would require changing layer representation",
+        ],
+    )
+    @patch("subprocess.run")
+    def test_does_not_retry_permanent_skopeo_copy_failures(
+        self, mock_subprocess_run, builder, stderr
+    ):
+        mock_subprocess_run.return_value = _make_completed_process(returncode=1, stderr=stderr)
+        with (
+            patch.object(builder._copy_manifest_to_commit_tag.retry, "sleep") as sleep,
+            pytest.raises(mab.IIBError, match="Failed to copy the manifest list"),
+        ):
+            builder._copy_manifest_to_commit_tag(
+                "quay.io/org/img@sha256:abc", "quay.io/org/img:sha"
+            )
+        mock_subprocess_run.assert_called_once()
+        sleep.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -730,28 +899,10 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
 
 
 class TestCreateAndPushManifestList:
-    @patch("multi_arch_builder.run_cmd")
-    def test_creates_and_pushes_manifest_for_each_tag(self, mock_run_cmd, builder):
-        """With a commit_sha, two tags should be created and pushed."""
-        builder.config.image_name = "quay.io/org/img:latest"
-        builder.config.commit_sha = "abc123"
-        platform_images = [
-            "quay.io/org/img:latest-amd64",
-            "quay.io/org/img:latest-arm64",
-        ]
-        # First call (rm) raises IIBError("Manifest list not found locally.") → tolerated
-
-        def side_effect(cmd, *args, **kwargs):
-            if "rm" in cmd:
-                raise mab.IIBError("Manifest list not found locally.")
-            return ""
-
-        mock_run_cmd.side_effect = side_effect
-        # Should not raise
-        builder._create_and_push_manifest_list.__wrapped__(builder, platform_images)
-
-        # Expect: for each of 2 tags → rm + create + 2×add + push = 5 calls × 2 = 10
-        assert mock_run_cmd.call_count == 10
+    @patch("multi_arch_builder.run_cmd", return_value="")
+    def test_requires_a_digest_reported_by_buildah(self, mock_run_cmd, builder):
+        with pytest.raises(mab.IIBError, match="did not return a readable manifest digest"):
+            builder._create_and_push_manifest_list.__wrapped__(builder, [])
 
     @patch("multi_arch_builder.run_cmd")
     def test_removes_existing_manifest_before_creating(self, mock_run_cmd, builder):
@@ -761,6 +912,8 @@ class TestCreateAndPushManifestList:
         rm_attempted = []
 
         def side_effect(cmd, *args, **kwargs):
+            if "--digestfile" in cmd:
+                Path(cmd[cmd.index("--digestfile") + 1]).write_text("sha256:" + "a" * 64)
             if "rm" in cmd:
                 rm_attempted.append(True)
                 raise mab.IIBError("Manifest list not found locally.")
@@ -798,6 +951,7 @@ class TestCreateAndPushManifestList:
         def side_effect(cmd, *args, **kwargs):
             if "push" in cmd:
                 push_cmds.append(cmd)
+                Path(cmd[cmd.index("--digestfile") + 1]).write_text("sha256:" + "a" * 64)
             if "rm" in cmd:
                 raise mab.IIBError("Manifest list not found locally.")
             return ""

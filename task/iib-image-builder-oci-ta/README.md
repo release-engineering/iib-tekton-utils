@@ -11,7 +11,8 @@ The task runs two steps:
    - loads build settings from the IIB build metadata JSON file,
    - generates an OPM cache from the file-based catalog under `configs/`,
    - builds a per-architecture image with `buildah bud` for each target arch,
-   - assembles and pushes a multi-architecture manifest list with `buildah manifest`.
+   - assembles and pushes a multi-architecture manifest list with `buildah manifest`,
+   - publishes the same digest under the commit tag using `skopeo copy --multi-arch index-only --preserve-digests` when `COMMIT_SHA` is set and differs from the primary tag.
 
 Build settings `opm_version`, `labels`, `arches`, and `binary_image` are read **only** from the IIB build metadata file (default `.iib-build-metadata.json` in the build context). Override the path with the `IIB_BUILD_METADATA_FILE_PATH` parameter.
 
@@ -78,7 +79,7 @@ IIB often writes `"opm"` when no OCP-to-OPM mapping is configured. The task imag
 
 | Name | Description | Default | Required |
 |---|---|---|---|
-| `IMAGE` | Image reference buildah will push | — | yes |
+| `IMAGE` | Image reference with an explicit tag that Buildah will push | — | yes |
 | `SOURCE_ARTIFACT` | Trusted Artifact URI with application source | — | yes |
 | `COMMIT_SHA` | Commit SHA; added as an extra manifest tag when set | `""` | yes at runtime* |
 | `CONTEXT` | Build context directory (relative to extracted source) | `.` | no |

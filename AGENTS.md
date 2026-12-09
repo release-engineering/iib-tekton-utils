@@ -74,14 +74,14 @@ pip install pre-commit && pre-commit install
 ## Pattern References
 
 - **Adding a new Tekton parameter**: Follow pattern in `task/iib-image-builder-oci-ta/iib-image-builder-oci-ta.yaml:17-58`
-- **Adding retry logic**: See `_build_image()` at multi-arch-builder.py:427 for tenacity decorator pattern
+- **Adding retry logic**: See `retry_transient_errors` in `multi-arch-builder.py` for the shared Tenacity policy
 - **Adding a new test class**: Follow `TestRunCmd` pattern in tests/unit/test_multi_arch_builder.py:66
 
 ## Architecture Notes
 
 - `MultiArchBuilder` class in multi-arch-builder.py:353 orchestrates the build
 - `generate_cache_locally()` at :295 runs OPM to create FBC cache
-- Retry logic via tenacity for buildah operations (:427, :524)
+- Tenacity retries transient failures in the Buildah build (`_build_image`) and the Skopeo commit-tag copy (`_copy_manifest_to_commit_tag`). The primary Buildah manifest push (`_create_and_push_manifest_list`) retries `IIBError`.
 - Exception hierarchy: `IIBBaseException` > `IIBError`, `ExternalServiceError`
 - Tests use `conftest.py` to load hyphenated `multi-arch-builder.py` via importlib
 
