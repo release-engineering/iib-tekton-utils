@@ -35,6 +35,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 DEFAULT_IIB_BUILD_METADATA_FILE_PATH = ".iib-build-metadata.json"
+DEFAULT_MANIFEST_PUSH_TIMEOUT_SECONDS = 1500
 # OPM binaries bundled in Containerfile.iib-build-task (keep in sync).
 BUNDLED_OPM_VERSIONS = (
     "v1.26.4",
@@ -163,6 +164,7 @@ class BuildConfig:
     opm_version: str
     binary_image: str = ""
     skip_opm_cache: bool = False
+    manifest_push_timeout_seconds: int = DEFAULT_MANIFEST_PUSH_TIMEOUT_SECONDS
     # Architecture mapping for platform names to expected architecture values
     arch_map: dict[str, str] = field(
         default_factory=lambda: {
@@ -586,13 +588,6 @@ class MultiArchBuilder:
 
         logger.info(f"✓ Architecture verification passed for {image_name}: {arch}")
 
-    @retry(
-        before_sleep=before_sleep_log(logger, logging.WARNING),
-        reraise=True,
-        retry=retry_if_exception_type(IIBError),
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=2),
-    )
     def _create_and_push_manifest_list(
         self,
         platform_images: list[str],
@@ -604,7 +599,7 @@ class MultiArchBuilder:
         :raises IIBError: if creating or pushing the manifest list fails
         """
         buildah_manifest_cmd = ["buildah", "manifest"]
-        image_name_repo, image_name_tag = self.config.image_name.split(":", 1)
+        image_name_repo, image_name_tag = self.config.image_name.rsplit(":", 1)
         # Initialize _tags with the output image tag
         _tags = [image_name_tag]
         if self.config.commit_sha:
@@ -641,20 +636,44 @@ class MultiArchBuilder:
                     ),
                 )
 
-            logger.debug("Pushing manifest list %s", output_pull_spec)
+            self._push_manifest(output_pull_spec)
+
+    @retry(
+        before_sleep=before_sleep_log(logger, logging.WARNING),
+        reraise=True,
+        retry=retry_if_exception_type((IIBError, ExternalServiceError)),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=2),
+    )
+    def _push_manifest(self, image: str) -> None:
+        timeout = self.config.manifest_push_timeout_seconds
+        logger.info("Pushing manifest list %s (timeout: %s seconds)", image, timeout)
+        try:
             run_cmd(
-                buildah_manifest_cmd
-                + [
+                [
+                    "buildah",
+                    "manifest",
                     "push",
                     "--all",
                     "--format",
                     "v2s2",
                     "--tls-verify=true",
-                    output_pull_spec,
-                    f"docker://{output_pull_spec}",
+                    "--retry",
+                    "0",
+                    image,
+                    f"docker://{image}",
                 ],
-                exc_msg=f"Failed to push the manifest list to {output_pull_spec}",
+                {"timeout": timeout},
+                exc_msg=f"Failed to push the manifest list to {image}",
             )
+        except subprocess.TimeoutExpired as exc:
+            stderr = exc.stderr
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode(errors="replace")
+            if stderr:
+                logger.error("Push of %s: %s", image, stderr.strip())
+            raise IIBError(f"Push of {image} timed out after {timeout} seconds") from exc
+        logger.info("Pushed manifest list %s", image)
 
     def build_all(self, ca_bundle_path: str | None = None) -> dict[str, Any]:
         """
@@ -847,6 +866,16 @@ def load_config_from_env(metadata_file_path: str | None = None) -> BuildConfig:
     else:
         logger.info("No binary_image configured in %s", metadata_path)
 
+    push_timeout = os.environ.get(
+        "IIB_MANIFEST_PUSH_TIMEOUT_SECONDS", str(DEFAULT_MANIFEST_PUSH_TIMEOUT_SECONDS)
+    )
+    try:
+        manifest_push_timeout_seconds = int(push_timeout)
+        if manifest_push_timeout_seconds < 1:
+            raise ValueError
+    except ValueError as exc:
+        raise IIBError("IIB_MANIFEST_PUSH_TIMEOUT_SECONDS must be a positive integer") from exc
+
     return BuildConfig(
         image_name=os.environ.get("IMAGE", ""),
         dockerfile_path=dockerfile_path,
@@ -858,6 +887,7 @@ def load_config_from_env(metadata_file_path: str | None = None) -> BuildConfig:
         opm_version=opm_version or "",
         binary_image=binary_image,
         skip_opm_cache=is_regenerate_bundle,
+        manifest_push_timeout_seconds=manifest_push_timeout_seconds,
     )
 
 

@@ -84,6 +84,7 @@ IIB often writes `"opm"` when no OCP-to-OPM mapping is configured. The task imag
 | `CONTEXT` | Build context directory (relative to extracted source) | `.` | no |
 | `DOCKERFILE` | Path to the Dockerfile (relative to extracted source) | `./Dockerfile` | no |
 | `IIB_BUILD_METADATA_FILE_PATH` | Path to IIB build metadata JSON (relative to `CONTEXT` unless absolute) | `.iib-build-metadata.json` | no |
+| `IIB_MANIFEST_PUSH_TIMEOUT_SECONDS` | Maximum duration in seconds of each multi-architecture image push attempt | `1500` | no |
 | `STORAGE_DRIVER` | buildah storage driver | `overlay` | no |
 | `caTrustConfigMapName` | ConfigMap containing the CA bundle | `trusted-ca` | no |
 | `caTrustConfigMapKey` | Key in the ConfigMap with CA bundle data | `ca-bundle.crt` | no |

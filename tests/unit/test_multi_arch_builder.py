@@ -748,10 +748,35 @@ class TestCreateAndPushManifestList:
 
         mock_run_cmd.side_effect = side_effect
         # Should not raise
-        builder._create_and_push_manifest_list.__wrapped__(builder, platform_images)
+        builder._create_and_push_manifest_list(platform_images)
 
         # Expect: for each of 2 tags → rm + create + 2×add + push = 5 calls × 2 = 10
         assert mock_run_cmd.call_count == 10
+
+    @patch("multi_arch_builder.run_cmd")
+    def test_retries_a_timed_out_push_without_recreating_the_manifest(self, mock_run_cmd, builder):
+        builder.config.image_name = "quay.io/org/img:v1"
+        builder.config.commit_sha = ""
+        builder.config.manifest_push_timeout_seconds = 45
+        push_attempts = 0
+
+        def run(cmd, params=None, **kwargs):
+            nonlocal push_attempts
+            if cmd[:3] == ["buildah", "manifest", "push"]:
+                push_attempts += 1
+                raise subprocess.TimeoutExpired(cmd, params["timeout"], stderr=b"upload stalled")
+
+        mock_run_cmd.side_effect = run
+        with (
+            patch.object(builder._push_manifest.retry, "sleep") as sleep,
+            pytest.raises(mab.IIBError, match="timed out after 45 seconds"),
+        ):
+            builder._create_and_push_manifest_list(["quay.io/org/img:v1-amd64"])
+
+        assert push_attempts == 3
+        assert sleep.call_count == 2
+        commands = [c.args[0][:3] for c in mock_run_cmd.call_args_list]
+        assert commands.count(["buildah", "manifest", "create"]) == 1
 
     @patch("multi_arch_builder.run_cmd")
     def test_removes_existing_manifest_before_creating(self, mock_run_cmd, builder):
@@ -767,9 +792,7 @@ class TestCreateAndPushManifestList:
             return ""
 
         mock_run_cmd.side_effect = side_effect
-        builder._create_and_push_manifest_list.__wrapped__(
-            builder, ["quay.io/org/img:latest-amd64"]
-        )
+        builder._create_and_push_manifest_list(["quay.io/org/img:latest-amd64"])
         assert rm_attempted
 
     @patch("multi_arch_builder.run_cmd")
@@ -784,9 +807,7 @@ class TestCreateAndPushManifestList:
 
         mock_run_cmd.side_effect = side_effect
         with pytest.raises(mab.IIBError, match="Error removing local manifest list"):
-            builder._create_and_push_manifest_list.__wrapped__(
-                builder, ["quay.io/org/img:latest-amd64"]
-            )
+            builder._create_and_push_manifest_list(["quay.io/org/img:latest-amd64"])
 
     @patch("multi_arch_builder.run_cmd")
     def test_push_uses_docker_scheme_and_all_flag(self, mock_run_cmd, builder):
@@ -803,11 +824,12 @@ class TestCreateAndPushManifestList:
             return ""
 
         mock_run_cmd.side_effect = side_effect
-        builder._create_and_push_manifest_list.__wrapped__(builder, ["quay.io/org/img:v1-amd64"])
+        builder._create_and_push_manifest_list(["quay.io/org/img:v1-amd64"])
 
         assert push_cmds, "push was never called"
         push_cmd = push_cmds[0]
         assert "--all" in push_cmd
+        assert push_cmd[push_cmd.index("--retry") + 1] == "0"
         assert "docker://quay.io/org/img:v1" in push_cmd
 
 
@@ -956,6 +978,18 @@ class TestLoadConfigFromEnv:
             "com.redhat.index.delivery.distribution_scope=prod",
         ]
         assert cfg.binary_image.startswith("quay.io/operator-framework/")
+
+    def test_reads_manifest_push_timeout_from_env(self, metadata_build_context, monkeypatch):
+        monkeypatch.setenv("IIB_MANIFEST_PUSH_TIMEOUT_SECONDS", "900")
+        assert mab.load_config_from_env().manifest_push_timeout_seconds == 900
+
+    @pytest.mark.parametrize("value", ["0", "-1", "5m"])
+    def test_rejects_invalid_manifest_push_timeout(
+        self, metadata_build_context, monkeypatch, value
+    ):
+        monkeypatch.setenv("IIB_MANIFEST_PUSH_TIMEOUT_SECONDS", value)
+        with pytest.raises(mab.IIBError, match="IIB_MANIFEST_PUSH_TIMEOUT_SECONDS"):
+            mab.load_config_from_env()
 
     def test_custom_metadata_file_path(self, metadata_build_context, sample_iib_metadata):
         custom = metadata_build_context / "meta" / "build.json"

@@ -93,6 +93,7 @@ OPTIONAL_PARAMS_WITH_DEFAULTS = {
     "CONTEXT": ".",
     "DOCKERFILE": "./Dockerfile",
     "IIB_BUILD_METADATA_FILE_PATH": ".iib-build-metadata.json",
+    "IIB_MANIFEST_PUSH_TIMEOUT_SECONDS": "1500",
     "STORAGE_DRIVER": "overlay",
     "caTrustConfigMapKey": "ca-bundle.crt",
     "caTrustConfigMapName": "trusted-ca",
@@ -211,7 +212,13 @@ class TestStepTemplate:
     def test_step_template_propagates_required_env_vars(self, spec):
         step_template = spec.get("stepTemplate", {})
         env_names = {e["name"] for e in step_template.get("env", [])}
-        for required in ("IMAGE", "COMMIT_SHA", "IIB_BUILD_METADATA_FILE_PATH", "CACHE_DIR"):
+        for required in (
+            "IMAGE",
+            "COMMIT_SHA",
+            "IIB_BUILD_METADATA_FILE_PATH",
+            "IIB_MANIFEST_PUSH_TIMEOUT_SECONDS",
+            "CACHE_DIR",
+        ):
             assert required in env_names, f"stepTemplate must expose env var '{required}'"
 
     def test_step_template_mounts_shared_and_workdir_volumes(self, spec):
