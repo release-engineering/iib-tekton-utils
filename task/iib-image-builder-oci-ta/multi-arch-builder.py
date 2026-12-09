@@ -66,6 +66,15 @@ class ExternalServiceError(IIBBaseException):
     """Exception for external service errors."""
 
 
+retry_transient_errors = retry(
+    before_sleep=before_sleep_log(logger, logging.WARNING),
+    reraise=True,
+    retry=retry_if_exception_type(ExternalServiceError),
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=2),
+)
+
+
 def _regex_reverse_search(
     regex: str,
     proc_response: subprocess.CompletedProcess,
@@ -144,6 +153,18 @@ def run_cmd(
                 match = _regex_reverse_search(regex, response)
                 if match:
                     raise ExternalServiceError(f"{exc_msg}: {': '.join(match.groups()).strip()}")
+
+        elif cmd[:2] == ["skopeo", "copy"]:
+            network_error = _regex_reverse_search(
+                r".*((?:connection (?:reset by peer|refused)|use of closed network connection|"
+                r"broken pipe|i/o timeout|context deadline exceeded|TLS handshake timeout|"
+                r"temporary failure in name resolution|"
+                r"(?:: |^)(?:unexpected )?EOF(?=\"?\s*$)|"
+                r"(?:HTTP status(?: code)?|status code):?\s+(?:429|5[0-9]{2})\b).*)",
+                response,
+            )
+            if network_error:
+                raise ExternalServiceError(f"{exc_msg}: {network_error.group(1).strip()}")
 
         raise IIBError(exc_msg)
 
@@ -490,13 +511,7 @@ class MultiArchBuilder:
             logger.error(f"✗ Failed to prepare system: {e}")
             raise
 
-    @retry(
-        before_sleep=before_sleep_log(logger, logging.WARNING),
-        reraise=True,
-        retry=retry_if_exception_type(ExternalServiceError),
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=2),
-    )
+    @retry_transient_errors
     def _build_image(self, arch: str, destination: str) -> None:
         """
         Build the index image for the specified architecture.
@@ -647,13 +662,7 @@ class MultiArchBuilder:
             raise IIBError(f"Buildah returned an invalid manifest digest for {image}")
         return digest
 
-    @retry(
-        before_sleep=before_sleep_log(logger, logging.WARNING),
-        reraise=True,
-        retry=retry_if_exception_type((IIBError, ExternalServiceError)),
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=2),
-    )
+    @retry_transient_errors
     def _copy_manifest_to_commit_tag(self, source_image: str, commit_image: str) -> None:
         """Copy the digest-pinned index within the same repository."""
         logger.info("Copying manifest list to %s", commit_image)

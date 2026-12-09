@@ -731,9 +731,9 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
 
 
 class TestCreateAndPushManifestList:
-    @patch("multi_arch_builder.run_cmd")
+    @patch("subprocess.run")
     def test_commit_tag_retry_keeps_pushed_digest_when_primary_tag_changes(
-        self, mock_run_cmd, builder
+        self, mock_subprocess_run, builder
     ):
         repo = "registry.example:5000/org/img"
         builder.config.image_name = f"{repo}:v1"
@@ -754,11 +754,13 @@ class TestCreateAndPushManifestList:
                 copied_digests.append(digest)
                 if len(copied_digests) == 1:
                     registry_tags[f"docker://{repo}:v1"] = "sha256:" + "b" * 64
-                    raise mab.IIBError("connection reset")
+                    return _make_completed_process(
+                        returncode=1, stderr='level=fatal msg="writing manifest: unexpected EOF"'
+                    )
                 registry_tags[target] = digest
-            return ""
+            return _make_completed_process()
 
-        mock_run_cmd.side_effect = run
+        mock_subprocess_run.side_effect = run
         with (
             patch.object(builder, "validate_dockerfile", return_value=True),
             patch.object(builder, "_prepare_system"),
@@ -767,7 +769,7 @@ class TestCreateAndPushManifestList:
         ):
             result = builder.build_all()
 
-        commands = [call.args[0] for call in mock_run_cmd.call_args_list]
+        commands = [call.args[0] for call in mock_subprocess_run.call_args_list]
         pushes = [cmd for cmd in commands if cmd[:3] == ["buildah", "manifest", "push"]]
         copies = [cmd for cmd in commands if cmd[:2] == ["skopeo", "copy"]]
         assert len(pushes) == 1
@@ -791,6 +793,52 @@ class TestCreateAndPushManifestList:
         assert registry_tags[f"docker://{repo}:abc123"] == pushed_digest
         assert result["digest"] == pushed_digest
         sleep.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            "writing manifest: use of closed network connection",
+            "reading manifest: read tcp: connection reset by peer",
+            "pinging container registry: context deadline exceeded",
+            "received unexpected HTTP status: 503 Service Unavailable",
+            "received unexpected HTTP status: 429 Too Many Requests",
+        ],
+    )
+    @patch("subprocess.run")
+    def test_retries_transient_skopeo_copy_failures(self, mock_subprocess_run, builder, stderr):
+        mock_subprocess_run.side_effect = [
+            _make_completed_process(returncode=1, stderr=stderr),
+            _make_completed_process(),
+        ]
+        with patch.object(builder._copy_manifest_to_commit_tag.retry, "sleep") as sleep:
+            builder._copy_manifest_to_commit_tag(
+                "quay.io/org/img@sha256:abc", "quay.io/org/img:sha"
+            )
+        assert mock_subprocess_run.call_count == 2
+        sleep.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "stderr",
+        [
+            "writing manifest: unauthorized: access denied",
+            "reading manifest: manifest unknown",
+            "Copying this image would require changing layer representation",
+        ],
+    )
+    @patch("subprocess.run")
+    def test_does_not_retry_permanent_skopeo_copy_failures(
+        self, mock_subprocess_run, builder, stderr
+    ):
+        mock_subprocess_run.return_value = _make_completed_process(returncode=1, stderr=stderr)
+        with (
+            patch.object(builder._copy_manifest_to_commit_tag.retry, "sleep") as sleep,
+            pytest.raises(mab.IIBError, match="Failed to copy the manifest list"),
+        ):
+            builder._copy_manifest_to_commit_tag(
+                "quay.io/org/img@sha256:abc", "quay.io/org/img:sha"
+            )
+        mock_subprocess_run.assert_called_once()
+        sleep.assert_not_called()
 
     @patch("multi_arch_builder.run_cmd", return_value="")
     def test_requires_a_digest_reported_by_buildah(self, mock_run_cmd, builder):
