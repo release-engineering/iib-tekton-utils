@@ -179,7 +179,18 @@ The image is based on `quay.io/konflux-ci/buildah-task` and bundles:
 - `skopeo`, `jq`, `python3`, and required Python packages (`tenacity`, `GitPython`, `kubernetes`, `ruamel.yaml`)
 - `multi-arch-builder.py` installed at `/usr/local/bin/`
 
-The Tekton task references `quay.io/exd-guild-hello-operator/iib-build-task:latest`; rebuild and push the image when changing the builder script or bundled OPM versions.
+The Tekton task pins the builder image to a specific digest (e.g., `quay.io/exd-guild-hello-operator/iib-build-task:latest@sha256:afc09ca2...`). The `:latest` tag is retained for readability, but the runtime resolves the image by digest. When you change the builder script or bundled OPM versions:
+
+1. Rebuild and push the image:
+   ```bash
+   buildah build -f Containerfile.iib-build-task -t quay.io/exd-guild-hello-operator/iib-build-task:latest .
+   buildah push quay.io/exd-guild-hello-operator/iib-build-task:latest
+   ```
+2. Retrieve the new digest:
+   ```bash
+   buildah inspect --format '{{.Digest}}' quay.io/exd-guild-hello-operator/iib-build-task:latest
+   ```
+3. Update the digest in `task/iib-image-builder-oci-ta/iib-image-builder-oci-ta.yaml` (the `build-multi-arch` step `image` field) with the new `@sha256:...` value.
 
 ## Contributing
 
