@@ -127,27 +127,7 @@ Shared fixtures:
 
 ### `tests/unit/test_multi_arch_builder.py`
 
-Unit tests for every public function and class in `multi-arch-builder.py`. External calls (`subprocess.run`, filesystem side effects) are mocked with `unittest.mock.patch` so no container runtime or OPM binary is required.
-
-| Test class | What is covered |
-|---|---|
-| `TestRegexReverseSearch` | Match ordering (bottom-up iteration), empty stderr, no-match |
-| `TestRunCmd` | Successful execution, default params, strict vs non-strict mode, buildah manifest-rm "image not known", HTTP 403/50x and closed-pipe → `ExternalServiceError`, opm error regex → `IIBError` |
-| `TestGenerateCacheLocally` | OPM command arguments, pre-existing cache cleanup, empty cache → `IIBError`, non-existent cache dir → `IIBError` |
-| `TestBuildConfig` | Default `arch_map`, custom `arch_map` |
-| `TestValidateDockerfile` | Existing Dockerfile → `True`, missing → `False` |
-| `TestUpdateCATrust` | Skips when bundle absent, copies and updates when present, re-raises `IIBError` |
-| `TestVerifyImageArchitecture` | Matching arch, mismatched arch → `ExternalServiceError`, missing key skips check, custom `arch_map`, `containers-storage:` scheme in inspect command |
-| `TestBuildImage` | buildah flags (`--override-arch`, `--arch`, `--tls-verify`, etc.), label injection, `BINARY_IMAGE` build arg, context path appended last, `ExternalServiceError` on network failure |
-| `TestCreateAndPushManifestList` | Tag count with and without `commit_sha`, tolerates "Manifest list not found locally", unexpected rm error re-raises, push uses `--all` and `docker://` scheme |
-| `TestResolveIibBuildMetadataPath` | Absolute vs relative metadata path resolution |
-| `TestLoadIibBuildMetadata` | Valid JSON load, missing file, invalid JSON, non-object root |
-| `TestOpmVersionFromMetadata` | Normalization of `opm-` prefix |
-| `TestLabelsFromMetadata` | Object → `key=value` list, invalid type → `IIBError` |
-| `TestArchesFromMetadata` | Valid arch list, empty/invalid → `IIBError` |
-| `TestBinaryImageFromMetadata` | Valid string, empty/invalid → `IIBError` |
-| `TestLoadConfigFromEnv` | Values from metadata file, custom metadata path, relative/absolute `CONTEXT` and `DOCKERFILE`, default `CACHE_DIR`, missing `opm_version`/`arches` → `IIBError` |
-| `TestMain` | Missing IMAGE exits 1, missing COMMIT_SHA exits 1, prints JSON to stdout, writes JSON to file, exits 1 on `IIBError` |
+Unit tests exercise environment and metadata parsing, catalog preparation, worker isolation and publication. Run all unit tests with `pytest tests/unit`.
 
 ### `tests/tekton/test_iib_image_builder_task.py`
 
@@ -176,10 +156,10 @@ The image is based on `quay.io/konflux-ci/buildah-task` and bundles:
 
 - Multiple OPM versions (v1.26.4, v1.28.0, v1.40.0, v1.44.0, v1.48.0,
   v1.50.0, v1.57.0, v1.61.0, v1.67.0, v1.69.0, v1.73.0, v1.74.0)
-- `skopeo`, `jq`, `python3`, and required Python packages (`tenacity`, `GitPython`, `kubernetes`, `ruamel.yaml`)
-- `multi-arch-builder.py` installed at `/usr/local/bin/`
+- `skopeo`, ORAS, `jq`, `python3` and required Python packages
+- `multi-arch-builder.py` and its sibling modules in `/usr/local/bin/`
 
-The Tekton task references `quay.io/exd-guild-hello-operator/iib-build-task:latest`; rebuild and push the image when changing the builder script or bundled OPM versions.
+After a builder change merges to `main`, CI publishes the image and reports its digest in the workflow summary. Use that digest when updating the Task to invoke the new CLI modes.
 
 ## Contributing
 

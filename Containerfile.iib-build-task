@@ -34,6 +34,7 @@ RUN microdnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=0 install \
     gzip \
     jq \
     tar \
+    util-linux-core \
     python3 \
     python3-pip \
     skopeo \
@@ -44,6 +45,7 @@ RUN microdnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=0 install \
 # Install Python dependencies
 RUN pip3 install --no-cache-dir \
     tenacity \
+    toml==0.10.2 \
     GitPython \
     kubernetes \
     ruamel.yaml
@@ -77,8 +79,9 @@ RUN curl -fsSL -o /usr/bin/opm-"${OPM_VERSION_1_26_4}" https://github.com/operat
     tar -xzf oras.tar.gz && rm oras.tar.gz && ls -la  && mv oras /usr/bin/oras && chmod +x /usr/bin/oras && \
     chmod +x /usr/bin/opm-*
 
-# Copy the multi-arch builder script
-COPY task/iib-image-builder-oci-ta/multi-arch-builder.py /usr/local/bin/multi-arch-builder.py
-RUN chmod +x /usr/local/bin/multi-arch-builder.py
+# Keep the CLI and its sibling modules in the same import directory.
+COPY task/iib-image-builder-oci-ta/*.py /usr/local/bin/
+RUN chmod +x /usr/local/bin/multi-arch-builder.py && \
+    python3 /usr/local/bin/multi-arch-builder.py --help
 
 ENTRYPOINT ["/usr/bin/bash"]

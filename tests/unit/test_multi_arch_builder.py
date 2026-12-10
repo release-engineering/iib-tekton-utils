@@ -298,23 +298,8 @@ class TestGenerateCacheLocally:
 
 
 class TestBuildConfig:
-    def test_default_arch_map(self):
-        cfg = mab.BuildConfig(
-            image_name="img:tag",
-            dockerfile_path="/Dockerfile",
-            context_path="/ctx",
-            platforms=["amd64"],
-            labels=[],
-            cache_dir="/cache",
-            commit_sha="sha",
-            opm_version="v1.40.0",
-        )
-        assert cfg.arch_map == {
-            "amd64": "amd64",
-            "arm64": "arm64",
-            "ppc64le": "ppc64le",
-            "s390x": "s390x",
-        }
+    def test_default_limit_is_four(self, build_config):
+        assert build_config.max_parallel_builds == 4
 
     def test_skip_opm_cache_defaults_to_false(self):
         cfg = mab.BuildConfig(
@@ -328,21 +313,6 @@ class TestBuildConfig:
             opm_version="v1.40.0",
         )
         assert cfg.skip_opm_cache is False
-
-    def test_custom_arch_map(self):
-        custom_map = {"amd64": "x86_64"}
-        cfg = mab.BuildConfig(
-            image_name="img:tag",
-            dockerfile_path="/Dockerfile",
-            context_path="/ctx",
-            platforms=["amd64"],
-            labels=[],
-            cache_dir="/cache",
-            commit_sha="sha",
-            opm_version="v1.40.0",
-            arch_map=custom_map,
-        )
-        assert cfg.arch_map == custom_map
 
 
 # ---------------------------------------------------------------------------
@@ -393,110 +363,6 @@ class TestUpdateCATrust:
 
 
 # ---------------------------------------------------------------------------
-# MultiArchBuilder._verify_image_architecture
-# ---------------------------------------------------------------------------
-
-
-class TestVerifyImageArchitecture:
-    @patch("multi_arch_builder.run_cmd")
-    def test_passes_when_architecture_matches(self, mock_run_cmd, builder):
-        mock_run_cmd.return_value = json.dumps({"Architecture": "amd64"})
-        # Should not raise
-        builder._verify_image_architecture("quay.io/org/img:latest-amd64", "amd64")
-
-    @patch("multi_arch_builder.run_cmd")
-    def test_raises_external_service_error_on_arch_mismatch(self, mock_run_cmd, builder):
-        mock_run_cmd.return_value = json.dumps({"Architecture": "arm64"})
-        with pytest.raises(mab.ExternalServiceError, match="Wrong arch created"):
-            builder._verify_image_architecture("quay.io/org/img:latest-amd64", "amd64")
-
-    @patch("multi_arch_builder.run_cmd")
-    def test_skips_check_when_architecture_key_missing(self, mock_run_cmd, builder):
-        mock_run_cmd.return_value = json.dumps({})
-        # Should log a warning but not raise
-        builder._verify_image_architecture("quay.io/org/img:latest-amd64", "amd64")
-
-    @patch("multi_arch_builder.run_cmd")
-    def test_uses_arch_map_for_comparison(self, mock_run_cmd, builder):
-        """Custom arch_map should be respected when comparing architectures."""
-        builder.config.arch_map = {"amd64": "x86_64"}
-        mock_run_cmd.return_value = json.dumps({"Architecture": "x86_64"})
-        # Should not raise — x86_64 is the mapped value for amd64
-        builder._verify_image_architecture("quay.io/org/img:latest-amd64", "amd64")
-
-    @patch("multi_arch_builder.run_cmd")
-    def test_inspect_command_uses_containers_storage_scheme(self, mock_run_cmd, builder):
-        mock_run_cmd.return_value = json.dumps({"Architecture": "arm64"})
-        image = "quay.io/org/img:latest-arm64"
-        builder._verify_image_architecture(image, "arm64")
-        cmd = mock_run_cmd.call_args[0][0]
-        assert f"containers-storage:{image}" in cmd
-
-
-# ---------------------------------------------------------------------------
-# MultiArchBuilder._build_image
-# ---------------------------------------------------------------------------
-
-
-class TestBuildImage:
-    @patch("multi_arch_builder.MultiArchBuilder._verify_image_architecture")
-    @patch("multi_arch_builder.run_cmd")
-    def test_executes_buildah_bud_with_correct_flags(self, mock_run_cmd, mock_verify, builder):
-        builder._build_image("amd64", "quay.io/org/img:latest-amd64")
-        cmd = mock_run_cmd.call_args[0][0]
-        assert cmd[0] == "buildah"
-        assert "bud" in cmd
-        assert "--override-arch" in cmd
-        assert "--arch" in cmd
-        assert "-t" in cmd
-        assert "quay.io/org/img:latest-amd64" in cmd
-
-    @patch("multi_arch_builder.MultiArchBuilder._verify_image_architecture")
-    @patch("multi_arch_builder.run_cmd")
-    def test_adds_labels_to_buildah_command(self, mock_run_cmd, mock_verify, builder):
-        builder.config.labels = ["version=1.0", "maintainer=team"]
-        builder._build_image("amd64", "quay.io/org/img:latest-amd64")
-        cmd = mock_run_cmd.call_args[0][0]
-        label_indices = [i for i, v in enumerate(cmd) if v == "--label"]
-        assert len(label_indices) == 2
-        assert cmd[label_indices[0] + 1] == "version=1.0"
-        assert cmd[label_indices[1] + 1] == "maintainer=team"
-
-    @patch("multi_arch_builder.MultiArchBuilder._verify_image_architecture")
-    @patch("multi_arch_builder.run_cmd")
-    def test_appends_context_path(self, mock_run_cmd, mock_verify, builder):
-        builder.config.context_path = "/tmp/ctx"
-        builder._build_image("amd64", "quay.io/org/img:latest-amd64")
-        cmd = mock_run_cmd.call_args[0][0]
-        assert cmd[-1] == "/tmp/ctx"
-
-    @patch("multi_arch_builder.MultiArchBuilder._verify_image_architecture")
-    @patch("multi_arch_builder.run_cmd")
-    def test_adds_binary_image_build_arg(self, mock_run_cmd, mock_verify, builder):
-        builder.config.binary_image = "quay.io/binary@sha256:abc"
-        builder._build_image("amd64", "quay.io/org/img:latest-amd64")
-        cmd = mock_run_cmd.call_args[0][0]
-        assert "--build-arg" in cmd
-        assert "BINARY_IMAGE=quay.io/binary@sha256:abc" in cmd
-
-    @patch("multi_arch_builder.MultiArchBuilder._verify_image_architecture")
-    @patch("multi_arch_builder.run_cmd")
-    def test_omits_binary_image_build_arg_when_unset(self, mock_run_cmd, mock_verify, builder):
-        builder.config.binary_image = ""
-        builder._build_image("amd64", "quay.io/org/img:latest-amd64")
-        cmd = mock_run_cmd.call_args[0][0]
-        assert "BINARY_IMAGE=" not in cmd
-
-    @patch("multi_arch_builder.MultiArchBuilder._verify_image_architecture")
-    @patch("multi_arch_builder.run_cmd", side_effect=mab.ExternalServiceError("503"))
-    def test_raises_external_service_error_on_network_failure(
-        self, mock_run_cmd, mock_verify, builder
-    ):
-        with pytest.raises(mab.ExternalServiceError):
-            builder._build_image.__wrapped__(builder, "amd64", "quay.io/org/img:latest-amd64")
-
-
-# ---------------------------------------------------------------------------
 # MultiArchBuilder.build_all – catalog dir permission normalization
 # ---------------------------------------------------------------------------
 
@@ -509,18 +375,10 @@ class TestBuildAllNormalizesConfigsPermissions:
     to match what the runtime image will see after COPY.
     """
 
-    @patch("multi_arch_builder.MultiArchBuilder._create_and_push_manifest_list")
-    @patch("multi_arch_builder.MultiArchBuilder._build_image")
     @patch("multi_arch_builder.generate_cache_locally")
-    @patch("multi_arch_builder.MultiArchBuilder._prepare_system")
-    @patch("multi_arch_builder.run_cmd")
     def test_catalog_tree_normalised_before_cache_generation(
         self,
-        mock_run_cmd,
-        mock_prepare,
         mock_gen_cache,
-        mock_build,
-        mock_manifest,
         tmp_path,
     ):
         context = tmp_path / "ctx"
@@ -571,12 +429,11 @@ class TestBuildAllNormalizesConfigsPermissions:
             (cache_dir / "digest").write_text("abc")
 
         mock_gen_cache.side_effect = capture_modes
-        mock_run_cmd.return_value = '{"Digest": "sha256:abc"}'
 
         umask_before = os.umask(0o022)
         os.umask(umask_before)
 
-        builder.build_all()
+        builder.prepare()
 
         umask_after = os.umask(0o022)
         os.umask(umask_after)
@@ -602,18 +459,10 @@ class TestBuildAllNormalizesConfigsPermissions:
 
 
 class TestBuildAllSkipsOpmCacheForRegenerateBundle:
-    @patch("multi_arch_builder.MultiArchBuilder._create_and_push_manifest_list")
-    @patch("multi_arch_builder.MultiArchBuilder._build_image")
     @patch("multi_arch_builder.generate_cache_locally")
-    @patch("multi_arch_builder.MultiArchBuilder._prepare_system")
-    @patch("multi_arch_builder.run_cmd")
     def test_skips_cache_generation_when_skip_opm_cache_is_true(
         self,
-        mock_run_cmd,
-        mock_prepare,
         mock_gen_cache,
-        mock_build,
-        mock_manifest,
         tmp_path,
     ):
         context = tmp_path / "ctx"
@@ -633,24 +482,15 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
             skip_opm_cache=True,
         )
         builder = mab.MultiArchBuilder(cfg)
-        mock_run_cmd.return_value = '{"Digest": "sha256:abc"}'
 
-        builder.build_all()
+        builder.prepare()
 
         mock_gen_cache.assert_not_called()
 
-    @patch("multi_arch_builder.MultiArchBuilder._create_and_push_manifest_list")
-    @patch("multi_arch_builder.MultiArchBuilder._build_image")
     @patch("multi_arch_builder.generate_cache_locally")
-    @patch("multi_arch_builder.MultiArchBuilder._prepare_system")
-    @patch("multi_arch_builder.run_cmd")
     def test_does_not_require_configs_directory_when_skip_opm_cache(
         self,
-        mock_run_cmd,
-        mock_prepare,
         mock_gen_cache,
-        mock_build,
-        mock_manifest,
         tmp_path,
     ):
         context = tmp_path / "ctx"
@@ -670,24 +510,13 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
             skip_opm_cache=True,
         )
         builder = mab.MultiArchBuilder(cfg)
-        mock_run_cmd.return_value = '{"Digest": "sha256:abc"}'
 
-        builder.build_all()
+        builder.prepare()
 
-        mock_build.assert_called_once()
-
-    @patch("multi_arch_builder.MultiArchBuilder._create_and_push_manifest_list")
-    @patch("multi_arch_builder.MultiArchBuilder._build_image")
     @patch("multi_arch_builder.generate_cache_locally")
-    @patch("multi_arch_builder.MultiArchBuilder._prepare_system")
-    @patch("multi_arch_builder.run_cmd")
     def test_still_generates_cache_when_skip_opm_cache_is_false(
         self,
-        mock_run_cmd,
-        mock_prepare,
         mock_gen_cache,
-        mock_build,
-        mock_manifest,
         tmp_path,
     ):
         context = tmp_path / "ctx"
@@ -717,102 +546,14 @@ class TestBuildAllSkipsOpmCacheForRegenerateBundle:
             (cache_dir / "packages.json").write_text("{}")
 
         mock_gen_cache.side_effect = populate_cache
-        mock_run_cmd.return_value = '{"Digest": "sha256:abc"}'
 
-        builder.build_all()
+        builder.prepare()
 
         mock_gen_cache.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
-# MultiArchBuilder._create_and_push_manifest_list
-# ---------------------------------------------------------------------------
-
-
-class TestCreateAndPushManifestList:
-    @patch("multi_arch_builder.run_cmd")
-    def test_creates_and_pushes_manifest_for_each_tag(self, mock_run_cmd, builder):
-        """With a commit_sha, two tags should be created and pushed."""
-        builder.config.image_name = "quay.io/org/img:latest"
-        builder.config.commit_sha = "abc123"
-        platform_images = [
-            "quay.io/org/img:latest-amd64",
-            "quay.io/org/img:latest-arm64",
-        ]
-        # First call (rm) raises IIBError("Manifest list not found locally.") → tolerated
-
-        def side_effect(cmd, *args, **kwargs):
-            if "rm" in cmd:
-                raise mab.IIBError("Manifest list not found locally.")
-            return ""
-
-        mock_run_cmd.side_effect = side_effect
-        # Should not raise
-        builder._create_and_push_manifest_list.__wrapped__(builder, platform_images)
-
-        # Expect: for each of 2 tags → rm + create + 2×add + push = 5 calls × 2 = 10
-        assert mock_run_cmd.call_count == 10
-
-    @patch("multi_arch_builder.run_cmd")
-    def test_removes_existing_manifest_before_creating(self, mock_run_cmd, builder):
-        builder.config.image_name = "quay.io/org/img:latest"
-        builder.config.commit_sha = ""
-
-        rm_attempted = []
-
-        def side_effect(cmd, *args, **kwargs):
-            if "rm" in cmd:
-                rm_attempted.append(True)
-                raise mab.IIBError("Manifest list not found locally.")
-            return ""
-
-        mock_run_cmd.side_effect = side_effect
-        builder._create_and_push_manifest_list.__wrapped__(
-            builder, ["quay.io/org/img:latest-amd64"]
-        )
-        assert rm_attempted
-
-    @patch("multi_arch_builder.run_cmd")
-    def test_unexpected_rm_error_re_raises(self, mock_run_cmd, builder):
-        builder.config.image_name = "quay.io/org/img:latest"
-        builder.config.commit_sha = ""
-
-        def side_effect(cmd, *args, **kwargs):
-            if "rm" in cmd:
-                raise mab.IIBError("permission denied")
-            return ""
-
-        mock_run_cmd.side_effect = side_effect
-        with pytest.raises(mab.IIBError, match="Error removing local manifest list"):
-            builder._create_and_push_manifest_list.__wrapped__(
-                builder, ["quay.io/org/img:latest-amd64"]
-            )
-
-    @patch("multi_arch_builder.run_cmd")
-    def test_push_uses_docker_scheme_and_all_flag(self, mock_run_cmd, builder):
-        builder.config.image_name = "quay.io/org/img:v1"
-        builder.config.commit_sha = ""
-
-        push_cmds = []
-
-        def side_effect(cmd, *args, **kwargs):
-            if "push" in cmd:
-                push_cmds.append(cmd)
-            if "rm" in cmd:
-                raise mab.IIBError("Manifest list not found locally.")
-            return ""
-
-        mock_run_cmd.side_effect = side_effect
-        builder._create_and_push_manifest_list.__wrapped__(builder, ["quay.io/org/img:v1-amd64"])
-
-        assert push_cmds, "push was never called"
-        push_cmd = push_cmds[0]
-        assert "--all" in push_cmd
-        assert "docker://quay.io/org/img:v1" in push_cmd
-
-
-# ---------------------------------------------------------------------------
-# IIB build metadata helpers
+# Metadata paths
 # ---------------------------------------------------------------------------
 
 

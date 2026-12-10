@@ -45,3 +45,6 @@ Thumbs.db
 
 # AgentReady reports
 .agentready/
+
+# Keep local Superpowers design specs out of release changes.
+/docs/superpowers/specs/
