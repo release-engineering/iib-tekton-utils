@@ -12,12 +12,28 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
-from dataclasses import dataclass, field
+import tempfile
+import time
+from contextlib import ExitStack
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+from iib_catalog import path_uses_directory, prepare_catalog
+from iib_publish import Publisher
+from iib_workers import (
+    SHA256,
+    WorkerProcesses,
+    build_attempt,
+    build_platforms,
+    parallel_limit,
+    parallel_recipe,
+    registry_authfiles,
+)
 from tenacity import (
     before_sleep_log,
     retry,
@@ -25,6 +41,8 @@ from tenacity import (
     stop_after_attempt,
     wait_exponential,
 )
+
+INVENTORY_PATH = Path("/shared/catalog-inventory.json")
 
 # Configure logging
 logging.basicConfig(
@@ -92,6 +110,8 @@ def run_cmd(
     params: dict[str, Any] | None = None,
     exc_msg: str | None = None,
     strict: bool = True,
+    *,
+    processes: WorkerProcesses | None = None,
 ) -> str:
     """
     Run the given command with the provided parameters.
@@ -105,8 +125,7 @@ def run_cmd(
     :raises IIBError: if the command fails
     """
     exc_msg = exc_msg or "An unexpected error occurred"
-    if not params:
-        params = {}
+    params = dict(params or {})
     params.setdefault("universal_newlines", True)
     params.setdefault("encoding", "utf-8")
     params.setdefault("stderr", subprocess.PIPE)
@@ -114,7 +133,12 @@ def run_cmd(
     check = params.pop("check", False)
 
     logger.debug('Running the command "%s"', " ".join(cmd))
-    response: subprocess.CompletedProcess = subprocess.run(cmd, check=check, **params)
+    if params.get("start_new_session"):
+        response = (processes or WorkerProcesses()).run(cmd, params)
+        if check:
+            response.check_returncode()
+    else:
+        response = subprocess.run(cmd, check=check, **params)
 
     if strict and response.returncode != 0:
         if {"buildah", "manifest", "rm"} <= set(cmd) and "image not known" in response.stderr:
@@ -142,7 +166,7 @@ def run_cmd(
             for regex in network_regexes:
                 match = _regex_reverse_search(regex, response)
                 if match:
-                    raise ExternalServiceError(f"{exc_msg}: {': '.join(match.groups()).strip()}")
+                    raise ExternalServiceError(f"{exc_msg}: {match.group(0)}")
 
         raise IIBError(exc_msg)
 
@@ -163,15 +187,7 @@ class BuildConfig:
     opm_version: str
     binary_image: str = ""
     skip_opm_cache: bool = False
-    # Architecture mapping for platform names to expected architecture values
-    arch_map: dict[str, str] = field(
-        default_factory=lambda: {
-            "amd64": "amd64",
-            "arm64": "arm64",
-            "ppc64le": "ppc64le",
-            "s390x": "s390x",
-        }
-    )
+    max_parallel_builds: int = 4
 
 
 def resolve_iib_build_metadata_path(context_path: str, metadata_file_path: str) -> Path:
@@ -321,7 +337,11 @@ def arches_from_metadata(metadata: dict[str, Any]) -> list[str] | None:
             f"expected array, got {type(raw_arches).__name__}"
         )
 
-    arches = [str(arch).strip() for arch in raw_arches if str(arch).strip()]
+    if any(not isinstance(arch, str) or not arch.strip() for arch in raw_arches):
+        raise IIBError("Each architecture must be a nonempty string")
+    arches = [arch.strip() for arch in raw_arches]
+    if len(arches) != len(set(arches)) or set(arches) - {"amd64", "arm64", "ppc64le", "s390x"}:
+        raise IIBError(f"Duplicate or unsupported architectures: {arches}")
     if not arches:
         raise IIBError(
             "Invalid arches in IIB build metadata file: "
@@ -394,7 +414,7 @@ def generate_cache_locally(
         # Remove contents but keep the directory structure because mount points cannot be removed
         for item in os.listdir(local_cache_path):
             item_path = os.path.join(local_cache_path, item)
-            if os.path.isfile(item_path):
+            if os.path.islink(item_path) or os.path.isfile(item_path):
                 os.remove(item_path)
             elif os.path.isdir(item_path):
                 shutil.rmtree(item_path)
@@ -489,287 +509,121 @@ class MultiArchBuilder:
             logger.error(f"✗ Failed to prepare system: {e}")
             raise
 
-    @retry(
-        before_sleep=before_sleep_log(logger, logging.WARNING),
-        reraise=True,
-        retry=retry_if_exception_type(ExternalServiceError),
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=2),
-    )
-    def _build_image(self, arch: str, destination: str) -> None:
-        """
-        Build the index image for the specified architecture.
-
-        :param str arch: the architecture to build this image for
-        :param str destination: the destination image name
-        :raises IIBError: if the build fails
-        """
-        logger.info(
-            "Building the container image with the %s dockerfile for arch %s and tagging it as %s",
-            os.path.basename(self.config.dockerfile_path),
-            arch,
-            destination,
-        )
-
-        # Prepare buildah command with improved options
-        cmd = [
-            "buildah",
-            "bud",
-            "--no-cache",
-            "--format",
-            "docker",
-            "--override-arch",
-            arch,
-            "--arch",
-            arch,
-            "--tls-verify=true",
-            "--ulimit",
-            "nofile=4096:4096",
-            "-t",
-            destination,
-            "-f",
-            self.config.dockerfile_path,
-        ]
-
-        # Add labels
-        for label in self.config.labels:
-            cmd.extend(["--label", label.strip()])
-
-        if self.config.binary_image:
-            cmd.extend(["--build-arg", f"BINARY_IMAGE={self.config.binary_image}"])
-
-        # Add context
-        cmd.append(self.config.context_path)
-
-        # Execute build with retry logic
-        run_cmd(cmd, {"timeout": 3600}, f"build for {arch} failed")
-
-        # Verify architecture was set correctly
-        logger.debug("Verifying that %s was built with expected arch %s", destination, arch)
-        self._verify_image_architecture(destination, arch)
-
-    def _verify_image_architecture(self, image_name: str, expected_arch: str) -> None:
-        """
-        Verify that the built image has the correct architecture using skopeo inspect.
-
-        :param str image_name: the image name to verify
-        :param str expected_arch: the expected architecture
-        """
-
-        # Get image architecture using skopeo inspect
-        inspect_cmd = ["skopeo", "inspect", "--no-tags", f"containers-storage:{image_name}"]
-        result = run_cmd(inspect_cmd, {"timeout": 60}, f"inspect {image_name} failed")
-        image_data = json.loads(result)
-
-        # Check architecture in image config
-        arch = image_data.get("Architecture")
-
-        if not arch:
-            logger.warning(
-                'The "Architecture" was not found in image metadata. '
-                "Skipping the check that confirms if the architecture was set correctly."
-            )
-            return
-
-        # Map of platform names to expected architecture values
-        # TODO: move to config
-        arch_map = self.config.arch_map
-
-        expected_arch_value = arch_map.get(expected_arch, expected_arch)
-
-        if arch != expected_arch_value:
-            logger.warning("Wrong arch created for %s", image_name)
-            raise ExternalServiceError(
-                f"Wrong arch created, for image {image_name} "
-                f"expected arch {expected_arch_value}, found {arch}"
-            )
-
-        logger.info(f"✓ Architecture verification passed for {image_name}: {arch}")
-
-    @retry(
-        before_sleep=before_sleep_log(logger, logging.WARNING),
-        reraise=True,
-        retry=retry_if_exception_type(IIBError),
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=2),
-    )
-    def _create_and_push_manifest_list(
-        self,
-        platform_images: list[str],
-    ) -> None:
-        """
-        Create and push the manifest list to the configured registry.
-
-        :param list platform_images: list of platform-specific image names
-        :raises IIBError: if creating or pushing the manifest list fails
-        """
-        buildah_manifest_cmd = ["buildah", "manifest"]
-        image_name_repo, image_name_tag = self.config.image_name.split(":", 1)
-        # Initialize _tags with the output image tag
-        _tags = [image_name_tag]
-        if self.config.commit_sha:
-            _tags.append(self.config.commit_sha)
-
-        output_pull_specs = []
-        for tag in _tags:
-            output_pull_spec = f"{image_name_repo}:{tag}"
-            output_pull_specs.append(output_pull_spec)
-            try:
-                run_cmd(
-                    buildah_manifest_cmd + ["rm", output_pull_spec],
-                    exc_msg=(
-                        f"Failed to remove local manifest list. {output_pull_spec} does not exist"
-                    ),
-                )
-            except IIBError as e:
-                error_msg = str(e)
-                if "Manifest list not found locally." not in error_msg:
-                    raise IIBError(f"Error removing local manifest list: {error_msg}")
-                logger.debug(
-                    "Manifest list cannot be removed. No manifest list %s found", output_pull_spec
-                )
-            logger.info("Creating the manifest list %s locally", output_pull_spec)
-            run_cmd(
-                buildah_manifest_cmd + ["create", output_pull_spec],
-                exc_msg=f"Failed to create the manifest list locally: {output_pull_spec}",
-            )
-            for arch_image in platform_images:
-                run_cmd(
-                    buildah_manifest_cmd + ["add", output_pull_spec, arch_image],
-                    exc_msg=(
-                        f"Failed to add {arch_image} to the local manifest list: {output_pull_spec}"
-                    ),
-                )
-
-            logger.debug("Pushing manifest list %s", output_pull_spec)
-            run_cmd(
-                buildah_manifest_cmd
-                + [
-                    "push",
-                    "--all",
-                    "--format",
-                    "v2s2",
-                    "--tls-verify=true",
-                    output_pull_spec,
-                    f"docker://{output_pull_spec}",
-                ],
-                exc_msg=f"Failed to push the manifest list to {output_pull_spec}",
-            )
-
-    def build_all(self, ca_bundle_path: str | None = None) -> dict[str, Any]:
-        """
-        Build multi-arch image and return results.
-
-        :param Optional[str] ca_bundle_path: path to CA bundle file for trust updates
-        :return: dictionary containing build results including image name, digest, platforms, etc.
-        :rtype: Dict[str, Any]
-        :raises IIBError: if the build process fails
-        :raises RuntimeError: if Dockerfile validation fails
-        """
-        logger.info("Starting multi-architecture build")
-
-        # Validate Dockerfile exists
+    def prepare(self):
+        """Prepare the only writable copy of the catalog before workers start."""
         if not self.validate_dockerfile():
-            raise RuntimeError("Dockerfile validation failed")
+            raise IIBError("Dockerfile validation failed")
+        start = time.monotonic()
+        inventory = prepare_catalog(self.config, generate_cache_locally)
+        logger.info("Prepared catalog in %.2fs", time.monotonic() - start)
+        return inventory
 
-        # Update CA trust if bundle provided
+    def read_inventory(self):
+        with INVENTORY_PATH.open(encoding="utf-8") as stream:
+            inventory = json.load(stream)
+        expected = set() if self.config.skip_opm_cache else {"configs", "cache"}
+        if not isinstance(inventory, dict) or set(inventory) != expected:
+            raise ValueError("Prepared inventory does not match the requested build type")
+        return inventory
+
+    def build_all(self, ca_bundle_path=None, *, prepared=False):
+        if not self.validate_dockerfile():
+            raise IIBError("Dockerfile validation failed")
+        scratch_parent = Path("/var/lib/containers" if prepared else tempfile.gettempdir())
+        if scratch_parent.resolve().is_relative_to(Path(self.config.context_path).resolve()):
+            raise ValueError(
+                f"Build scratch directory overlaps the source context: {scratch_parent}"
+            )
         if ca_bundle_path:
             self._update_ca_trust(ca_bundle_path)
-
-        # Prepare system
         self._prepare_system()
-
-        if self.config.skip_opm_cache:
-            logger.info("Skipping OPM cache generation (regenerate-bundle request)")
-        else:
-            # Generate cache using OPM
-            logger.info("Generating cache using OPM")
-            catalog_dir = Path(self.config.context_path) / "configs"
-            if not catalog_dir.exists():
-                raise IIBError(f"Catalog directory not found at {catalog_dir}")
-
-            logger.info(f"Found catalog directory at {catalog_dir}")
-
-            logger.debug("Normalising permissions under %s", catalog_dir)
-            # Dockerfile COPY normalizes the root destination directory to mode 0755
-            # regardless of the source mode.  opm includes directory modes in its
-            # cache digest, so the modes at generation time must match what will
-            # appear in the final image after COPY — otherwise the runtime integrity
-            # check fails.  Normalise every directory to 0755 and every file to 0644
-            # so the digest is stable regardless of the source umask.
-            for dirpath, _dirnames, filenames in os.walk(str(catalog_dir)):
-                os.chmod(dirpath, 0o755)
-                for fname in filenames:
-                    os.chmod(os.path.join(dirpath, fname), 0o644)
-
-            # OpenShift emptyDir volumes carry the setgid bit (mode 2777) and pods
-            # often run with a restrictive umask (e.g. 0027), so opm creates cache
-            # entries with non-standard modes (2750 dirs, 0640 files).  Dockerfile
-            # COPY then normalises the root to 0755, making the runtime digest
-            # diverge from the stored one.  Strip setgid from the cache mount and
-            # force umask 0022 so opm writes standard 0755/0644 entries whose
-            # digest survives COPY.
-            cache_path = Path(self.config.cache_dir)
-            if cache_path.exists():
-                os.chmod(str(cache_path), 0o755)
-            old_umask = os.umask(0o022)
-
-            try:
-                generate_cache_locally(
-                    base_dir=self.config.context_path,
-                    fbc_dir=str(catalog_dir),
-                    local_cache_path=self.config.cache_dir,
-                    opm_version=self.config.opm_version,
+        provenance = {}
+        if prepared:
+            uid = os.environ.get("TASKRUN_UID")
+            source = os.environ.get("SOURCE_ARTIFACT", "")
+            if not uid or not SHA256.fullmatch(source.rpartition("@")[2]):
+                raise ValueError(
+                    "--build-prepared requires TASKRUN_UID and a digest-addressed SOURCE_ARTIFACT"
                 )
-            finally:
-                os.umask(old_umask)
+            provenance = {"taskrun_uid": uid, "source_artifact": source}
+        authfiles = registry_authfiles()
+        authfile = authfiles[0] if os.environ.get("REGISTRY_AUTH_FILE") else None
+        publisher = Publisher(self.config.image_name, self.config.commit_sha, authfiles or None)
+        publisher.preflight()
+        inventory = self.read_inventory() if prepared else self.prepare()
+        config = self.config
+        limit = min(config.max_parallel_builds, len(config.platforms)) if prepared else 1
+        pinned_args = []
+        if prepared and len(config.platforms) > 1:
+            pinned_args = parallel_recipe(config, authfile, run_cmd)
+            if pinned_args is None:
+                logger.info("Using one worker: Dockerfile inputs cannot be pinned")
+                limit, pinned_args = 1, []
+            elif limit > 1 and not all(
+                os.statvfs(p).f_flag & os.ST_RDONLY
+                for p in (config.context_path, config.dockerfile_path)
+            ):
+                logger.info("Using one worker: source mounts are writable")
+                limit = 1
+        logger.info("Building %s with up to %d worker(s)", config.platforms, limit)
 
-            # Copy cache into build context so Dockerfile can access it
-            logger.info("Copying cache into build context")
-            context_cache_dir = Path(self.config.context_path) / "cache"
-            try:
-                if context_cache_dir.exists():
-                    shutil.rmtree(context_cache_dir)
-                shutil.copytree(self.config.cache_dir, context_cache_dir)
-                logger.info(f"✓ Cache copied to {context_cache_dir}")
-            except OSError as e:
-                logger.error(f"Failed to copy cache to build context: {e}")
-                raise IIBError(f"Failed to copy cache to build context: {e}")
+        # The private graphroots may still have a kernel mount after a failed Buildah
+        # command. Let Kubernetes reclaim this emptyDir when the pod exits. Never
+        # recursively remove a possibly mounted graphroot. Standalone mode uses its
+        # existing store and only creates temporary exports here.
+        with ExitStack() as cleanup:
+            if prepared:
+                scratch = Path(tempfile.mkdtemp(prefix="iib-", dir="/var/lib/containers"))
+            else:
+                scratch = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="iib-")))
 
-        # Build images for each platform
-        platform_images = []
-        for platform in self.config.platforms:
-            try:
-                platform_clean = platform.strip()
-                # output-image:tag-platform
-                platform_image = f"{self.config.image_name}-{platform_clean}"
-                self._build_image(platform_clean, platform_image)
-                platform_images.append(platform_image)
-            except (IIBError, ExternalServiceError) as e:
-                logger.error(f"Failed to build for {platform}: {e}")
-                raise
+            processes = WorkerProcesses()
+            run_worker = partial(run_cmd, processes=processes)
 
-        # Create and push manifest
-        logger.info("Creating and pushing multi-arch manifest")
+            @retry(
+                before_sleep=before_sleep_log(logger, logging.WARNING),
+                reraise=True,
+                retry=retry_if_exception_type(ExternalServiceError),
+                stop=stop_after_attempt(3),
+                wait=wait_exponential(multiplier=2),
+                sleep=processes.cancelled.wait,
+            )
+            def build(arch):
+                processes.check_cancelled()
+                attempt = Path(tempfile.mkdtemp(prefix=f"{arch}-", dir=scratch))
+                return build_attempt(
+                    config,
+                    arch,
+                    attempt,
+                    prepared,
+                    authfile,
+                    inventory,
+                    pinned_args,
+                    run_worker,
+                    processes.check_cancelled,
+                )
 
-        # Create and push manifest list
-        self._create_and_push_manifest_list(platform_images)
-
-        # Get manifest digest
-        inspect_cmd = ["skopeo", "inspect", "--no-tags", f"docker://{self.config.image_name}"]
-        result = run_cmd(inspect_cmd, {"timeout": 60}, "inspect manifest failed")
-        manifest_data = json.loads(result)
-        digest = manifest_data.get("Digest", "")
+            children = build_platforms(config.platforms, limit, build, cancel=processes.cancel)
+            actual = [c["descriptor"]["platform"] for c in children]
+            if [(p["os"], p["architecture"]) for p in actual] != [
+                ("linux", arch) for arch in config.platforms
+            ]:
+                raise IIBError("Completed platforms differ from the requested platforms")
+            start = time.monotonic()
+            digest = publisher.publish(children, scratch, provenance)
+            if not SHA256.fullmatch(digest):
+                raise IIBError("Publisher returned an invalid manifest digest")
+            logger.info("Verified registry publication in %.2fs", time.monotonic() - start)
 
         results = {
-            "image_name": self.config.image_name,
+            "image_name": config.image_name,
             "digest": digest,
-            "platforms": self.config.platforms,
-            "platform_images": platform_images,
-            "opm_version": self.config.opm_version,
+            "platforms": config.platforms,
+            "platform_images": [f"{config.image_name}-{arch}" for arch in config.platforms],
+            "opm_version": config.opm_version,
         }
-        if self.config.binary_image:
-            results["binary_image"] = self.config.binary_image
+        if config.binary_image:
+            results["binary_image"] = config.binary_image
         return results
 
 
@@ -808,9 +662,14 @@ def load_config_from_env(metadata_file_path: str | None = None) -> BuildConfig:
     logger.info("IIB build metadata file path: %s", metadata_file_path)
 
     metadata_path = resolve_iib_build_metadata_path(context_path, metadata_file_path)
+    cache_dir = os.environ.get("CACHE_DIR", "/var/workdir/cache")
     metadata = load_iib_build_metadata(metadata_path)
 
     is_regenerate_bundle = "package_name" in metadata
+    if not is_regenerate_bundle:
+        replaced_paths = (Path(cache_dir).resolve(), (Path(context_path) / "cache").resolve())
+        if any(path_uses_directory(p, replaced_paths) for p in (metadata_path, dockerfile_path)):
+            raise IIBError("Build metadata or Dockerfile overlaps a cache directory")
     if is_regenerate_bundle:
         logger.info("Detected regenerate-bundle request (package_name present in metadata)")
         opm_version = ""
@@ -853,12 +712,29 @@ def load_config_from_env(metadata_file_path: str | None = None) -> BuildConfig:
         context_path=context_path,
         platforms=platforms,
         labels=labels,
-        cache_dir=os.environ.get("CACHE_DIR", "/var/workdir/cache"),
+        cache_dir=cache_dir,
+        max_parallel_builds=parallel_limit(os.environ.get("MAX_PARALLEL_BUILDS", "4")),
         commit_sha=os.environ.get("COMMIT_SHA", ""),
         opm_version=opm_version or "",
         binary_image=binary_image,
         skip_opm_cache=is_regenerate_bundle,
     )
+
+
+def write_json(path: Path, data: dict) -> None:
+    """A reader sees either the previous complete document or the new one."""
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=path.parent, delete=False, encoding="utf-8"
+    ) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(data, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def main():
@@ -883,6 +759,9 @@ def main():
         ),
     )
 
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--prepare-only", action="store_true")
+    modes.add_argument("--build-prepared", action="store_true")
     args = parser.parse_args()
 
     try:
@@ -894,22 +773,54 @@ def main():
 
         # Create builder and run build
         builder = MultiArchBuilder(config)
-        results = builder.build_all(args.ca_bundle)
+        if args.prepare_only or args.build_prepared:
+            for writable in (INVENTORY_PATH, Path("/var/lib/containers"), Path(config.cache_dir)):
+                if writable.resolve().is_relative_to(Path(config.context_path).resolve()):
+                    raise IIBError(f"Writable task path overlaps build context: {writable}")
+        if args.output:
+            target = Path(args.output).resolve()
+            inputs = (
+                Path(config.dockerfile_path).resolve(),
+                resolve_iib_build_metadata_path(
+                    config.context_path, args.iib_build_metadata_file_path
+                ).resolve(),
+                INVENTORY_PATH.resolve(),
+            )
+            if target in inputs or any(
+                target.is_relative_to(Path(p).resolve())
+                for p in (config.context_path, config.cache_dir)
+            ):
+                raise IIBError(f"Result output overlaps a build input: {target}")
+        if args.prepare_only:
+            if args.ca_bundle:
+                builder._update_ca_trust(args.ca_bundle)
+            write_json(INVENTORY_PATH, builder.prepare())
+            return
+        results = builder.build_all(args.ca_bundle, prepared=args.build_prepared)
 
         # Output results
         if args.output:
-            with open(args.output, "w") as f:
-                json.dump(results, f, indent=2)
+            write_json(Path(args.output), results)
             logger.info(f"Results written to: {args.output}")
         else:
             print(json.dumps(results, indent=2))
 
         logger.info("Multi-architecture build completed successfully")
 
-    except (IIBError, ExternalServiceError, RuntimeError, ValueError) as e:
+    except (IIBBaseException, RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
         logger.error(f"Build failed: {e}")
         sys.exit(1)
 
 
-if __name__ == "__main__":
+def cli():
+    def terminate(signum, frame):
+        # Let cancellation finish reaping workers if the pod sends TERM again.
+        signal.signal(signum, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
     main()
+
+
+if __name__ == "__main__":
+    cli()
