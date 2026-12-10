@@ -11,8 +11,7 @@ metadata:
     build.appstudio.redhat.com/build_type: docker
 spec:
   description: |-
-    This task builds source code into multi-architecture index images using Python orchestration
-    with buildah.
+    Prepare a catalog once, build the requested Linux architectures, and publish a verified multi-architecture index image.
   params:
     - name: COMMIT_SHA
       description: The image is built from this commit.
@@ -33,6 +32,10 @@ spec:
     - name: IMAGE
       description: Reference of the image buildah will produce.
       type: string
+    - name: MAX_PARALLEL_BUILDS
+      description: Maximum simultaneous architecture builds (1 through 4).
+      type: string
+      default: "4"
     - name: SOURCE_ARTIFACT
       description: The Trusted Artifact URI pointing to the artifact with the application source code.
       type: string
@@ -67,6 +70,8 @@ spec:
         optional: true
     - name: varlibcontainers
       emptyDir: {}
+    - name: blob-info-cache
+      emptyDir: {}
     - name: workdir
       emptyDir: {}
     - name: cache
@@ -87,13 +92,6 @@ spec:
         value: $(params.STORAGE_DRIVER)
       - name: CACHE_DIR
         value: /var/workdir/cache
-    volumeMounts:
-      - mountPath: /shared
-        name: shared
-      - mountPath: /var/workdir
-        name: workdir
-      - mountPath: /var/workdir/cache
-        name: cache
   steps:
     - name: use-trusted-artifact
       image: quay.io/konflux-ci/build-trusted-artifacts:latest@sha256:edd8e3affc389320b15b9de8a5aedbf7b0463211b77c981563a2cfa20076b0c0
@@ -107,10 +105,39 @@ spec:
         - use
         - $(params.SOURCE_ARTIFACT)=/var/workdir/source
       volumeMounts:
+        - mountPath: /var/workdir
+          name: workdir
         - mountPath: /etc/pki/tls/certs/ca-custom-bundle.crt
           name: trusted-ca
           readOnly: true
           subPath: ca-bundle.crt
+    - name: prepare-build-context
+      image: quay.io/exd-guild-hello-operator/iib-build-task:latest@sha256:afc09ca2da970b0aa284fee8752d244bacacf0b309249426e12688c5bb42dd95
+      computeResources:
+        limits:
+          memory: 15Gi
+        requests:
+          cpu: "1"
+          memory: 4Gi
+      workingDir: /var/workdir
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        exec python3 -u /usr/local/bin/multi-arch-builder.py --prepare-only \
+          --ca-bundle /mnt/trusted-ca/ca-bundle.crt \
+          --iib-build-metadata-file-path "$IIB_BUILD_METADATA_FILE_PATH"
+      volumeMounts:
+        - mountPath: /var/workdir
+          name: workdir
+        - mountPath: /var/workdir/cache
+          name: cache
+        - mountPath: /shared
+          name: shared
+        - mountPath: /mnt/trusted-ca
+          name: trusted-ca
+          readOnly: true
+      securityContext:
+        runAsUser: 0
     - name: build-multi-arch
       image: quay.io/exd-guild-hello-operator/iib-build-task:latest@sha256:afc09ca2da970b0aa284fee8752d244bacacf0b309249426e12688c5bb42dd95
       computeResources:
@@ -121,46 +148,67 @@ spec:
           memory: 4Gi
       workingDir: /var/workdir
       env:
-        - name: IIB_BUILD_METADATA_FILE_PATH
-          value: $(params.IIB_BUILD_METADATA_FILE_PATH)
+        - name: MAX_PARALLEL_BUILDS
+          value: $(params.MAX_PARALLEL_BUILDS)
+        - name: SOURCE_ARTIFACT
+          value: $(params.SOURCE_ARTIFACT)
+        - name: TASKRUN_UID
+          value: $(context.taskRun.uid)
       script: |
         #!/bin/bash
         set -euo pipefail
-
-        echo "[$(date --utc -Ins)] Starting multi-architecture build with Python orchestration"
-        echo "IIB build metadata file path: $(params.IIB_BUILD_METADATA_FILE_PATH)"
-
-        # Run the Python build script
-        python3 -u /usr/local/bin/multi-arch-builder.py \
+        # Tekton can signal just the step script. Forward TERM and wait for the
+        # coordinator to stop its worker groups before this step exits.
+        terminate_build() {
+          trap '' TERM
+          if [[ -n "${!:-}" ]]; then
+            kill -TERM "$!" 2>/dev/null || true
+            wait "$!" || true
+          fi
+          exit 143
+        }
+        trap terminate_build TERM
+        python3 -u /usr/local/bin/multi-arch-builder.py --build-prepared \
           --ca-bundle /mnt/trusted-ca/ca-bundle.crt \
-          --output /var/workdir/build-results.json \
-          --iib-build-metadata-file-path "$(params.IIB_BUILD_METADATA_FILE_PATH)"
+          --output /shared/build-results.json \
+          --iib-build-metadata-file-path "$IIB_BUILD_METADATA_FILE_PATH" &
+        wait "$!"
+        trap - TERM
 
-        # Extract results for Tekton
-        if [ -f "/var/workdir/build-results.json" ]; then
-          # Extract digest
-          jq -r '.digest' /var/workdir/build-results.json > $(results.IMAGE_DIGEST.path)
+        python3 - /shared/build-results.json "$(results.IMAGE_DIGEST.path)" \
+          "$(results.IMAGE_URL.path)" "$(results.IMAGE_REF.path)" <<'PY'
+        import json
+        import os
+        import re
+        import sys
+        from pathlib import Path
 
-          # Extract image URL
-          jq -r '.image_name' /var/workdir/build-results.json > $(results.IMAGE_URL.path)
-
-          # Create image reference
-          IMAGE_NAME=$(jq -r '.image_name' /var/workdir/build-results.json)
-          DIGEST=$(jq -r '.digest' /var/workdir/build-results.json)
-          echo "${IMAGE_NAME}@${DIGEST}" > $(results.IMAGE_REF.path)
-
-          # Log build summary
-          echo "=== Build Summary ==="
-          echo "Image: $IMAGE_NAME"
-          echo "Digest: $DIGEST"
-          echo "Platforms: $(jq -r '.platforms | join(", ")' /var/workdir/build-results.json)"
-          echo "OPM Version: $(jq -r '.opm_version' /var/workdir/build-results.json)"
-        fi
-
-        echo "[$(date --utc -Ins)] Multi-architecture build completed"
+        result_file, digest_file, url_file, ref_file = map(Path, sys.argv[1:])
+        result = json.loads(result_file.read_text())
+        digest = result["digest"]
+        image = result["image_name"]
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            sys.exit("Builder result has an invalid manifest digest")
+        if not image or image != os.environ["IMAGE"]:
+            sys.exit("Builder result image differs from IMAGE")
+        digest_file.write_text(digest)
+        url_file.write_text(image)
+        ref_file.write_text(f"{image}@{digest}")
+        PY
       volumeMounts:
+        - mountPath: /var/workdir
+          name: workdir
+          readOnly: true
+        - mountPath: /var/workdir/cache
+          name: cache
+          readOnly: true
+        - mountPath: /shared
+          name: shared
         - mountPath: /var/lib/containers
           name: varlibcontainers
+        - mountPath: /var/lib/containers/cache
+          name: blob-info-cache
+          readOnly: true
         - mountPath: /mnt/trusted-ca
           name: trusted-ca
           readOnly: true

@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 # ---------------------------------------------------------------------------
 # Module loading
@@ -19,6 +20,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).parent.parent
 TASK_DIR = REPO_ROOT / "task" / "iib-image-builder-oci-ta"
+sys.path.insert(0, str(TASK_DIR))
 SCRIPT_PATH = TASK_DIR / "multi-arch-builder.py"
 TASK_YAML_PATH = TASK_DIR / "iib-image-builder-oci-ta.yaml"
 
@@ -41,6 +43,11 @@ _load_multi_arch_builder()
 # ---------------------------------------------------------------------------
 # Common fixtures
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def task():
+    return yaml.safe_load(TASK_YAML_PATH.read_text())
 
 
 @pytest.fixture()
