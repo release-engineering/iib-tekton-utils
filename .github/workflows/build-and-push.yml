@@ -7,7 +7,7 @@ on:
       - main
     paths:
       - 'Containerfile.iib-build-task'
-      - 'task/iib-image-builder-oci-ta/multi-arch-builder.py'
+      - 'task/iib-image-builder-oci-ta/*.py'
 jobs:
   build-and-push:
     name: Build and Push Docker Image (Buildah)
@@ -23,8 +23,8 @@ jobs:
         with:
           images: quay.io/exd-guild-hello-operator/iib-build-task
           tags: |
-            type=sha,format=long # Tag with full Git SHA
-            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }} # Tag 'latest' only on pushes to the default branch
+            type=sha,format=long
+            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Build iib-build-task
         id: build-iib-build-task
@@ -43,3 +43,8 @@ jobs:
           registry: quay.io/exd-guild-hello-operator
           username: ${{ secrets.QUAY_USERNAME }}
           password: ${{ secrets.QUAY_TOKEN }}
+
+      - name: Report the builder digest for the Task
+        env:
+          BUILDER_DIGEST: ${{ steps.push-iib-build-task.outputs.digest }}
+        run: echo "Builder image digest for both Task steps is $BUILDER_DIGEST" >> "$GITHUB_STEP_SUMMARY"

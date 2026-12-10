@@ -3,6 +3,7 @@
 
 # Runtime dependencies
 tenacity==8.2.3
+toml==0.10.2
 
 # Test dependencies
 pytest==9.0.3

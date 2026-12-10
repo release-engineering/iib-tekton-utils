@@ -19,6 +19,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).parent.parent
 TASK_DIR = REPO_ROOT / "task" / "iib-image-builder-oci-ta"
+sys.path.insert(0, str(TASK_DIR))
 SCRIPT_PATH = TASK_DIR / "multi-arch-builder.py"
 TASK_YAML_PATH = TASK_DIR / "iib-image-builder-oci-ta.yaml"
 
