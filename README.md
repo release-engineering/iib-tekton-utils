@@ -11,12 +11,21 @@ Tekton tasks and supporting tooling for building multi-architecture Operator Ind
 ├── task/
 │   └── iib-image-builder-oci-ta/
 │       ├── iib-image-builder-oci-ta.yaml # Tekton Task definition
-│       ├── multi-arch-builder.py         # Python orchestration script (runs inside the task)
+│       ├── multi-arch-builder.py         # Coordinator: config, CLI, orchestration
+│       ├── iib_catalog.py               # Catalog prep, mode normalization, OPM cache
+│       ├── iib_publish.py               # Registry publish, manifest list via ORAS
+│       ├── iib_workers.py               # Worker processes, parallel builds
 │       └── README.md                     # Task-specific usage docs
 └── tests/
     ├── conftest.py                        # Shared fixtures and module loader
     ├── unit/
-    │   └── test_multi_arch_builder.py    # Unit tests for multi-arch-builder.py
+    │   ├── test_multi_arch_builder.py    # Unit tests for coordinator
+    │   ├── test_iib_catalog.py           # Unit tests for catalog preparation
+    │   ├── test_iib_publish.py           # Unit tests for registry publication
+    │   └── test_iib_workers.py           # Unit tests for worker processes
+    ├── integration/
+    │   ├── test_linux_images.py          # Offline Buildah + OPM qualification
+    │   └── test_worker_processes.py      # Process-group and namespace checks
     └── tekton/
         └── test_iib_image_builder_task.py # Structural tests for the Tekton task YAML
 ```
@@ -125,9 +134,29 @@ Shared fixtures:
 | `sample_iib_metadata` | Example IIB build metadata JSON object |
 | `metadata_build_context` | Temp directory with `.iib-build-metadata.json` and Tekton env vars set |
 
-### `tests/unit/test_multi_arch_builder.py`
+### `tests/unit/`
 
-Unit tests exercise environment and metadata parsing, catalog preparation, worker isolation and publication. Run all unit tests with `pytest tests/unit`.
+Unit tests exercise all Python modules. Each source module has a dedicated test file:
+
+| Test file | Module under test |
+|---|---|
+| `test_multi_arch_builder.py` | `multi-arch-builder.py` — coordinator orchestration |
+| `test_iib_catalog.py` | `iib_catalog.py` — catalog preparation and mode verification |
+| `test_iib_publish.py` | `iib_publish.py` — registry publication and manifest list |
+| `test_iib_workers.py` | `iib_workers.py` — worker processes and parallel builds |
+
+Run all unit tests with `pytest tests/unit`.
+
+### `tests/integration/`
+
+Integration tests validate worker process behavior on Linux with real child processes:
+
+| Test file | What is covered |
+|---|---|
+| `test_linux_images.py` | Offline Buildah and OPM qualification |
+| `test_worker_processes.py` | Process-group isolation and namespace-helper checks |
+
+Run with `pytest tests/integration/test_worker_processes.py` (requires Linux).
 
 ### `tests/tekton/test_iib_image_builder_task.py`
 

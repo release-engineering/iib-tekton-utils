@@ -7,11 +7,11 @@ Tekton task that builds multi-architecture Operator Index Images from a Trusted 
 The task runs two steps:
 
 1. **`use-trusted-artifact`** — extracts the application source from a Trusted Artifact URI into `/var/workdir/source`.
-2. **`build-multi-arch`** — runs `multi-arch-builder.py`, which:
+2. **`build-multi-arch`** — runs `multi-arch-builder.py`, which coordinates three specialized modules:
    - loads build settings from the IIB build metadata JSON file,
-   - generates an OPM cache from the file-based catalog under `configs/`,
-   - builds a per-architecture image with `buildah bud` for each target arch,
-   - assembles and pushes a multi-architecture manifest list with `buildah manifest`.
+   - runs catalog preparation and OPM cache generation (`iib_catalog.py`),
+   - builds per-architecture images in parallel via worker processes (`iib_workers.py`),
+   - uploads child manifests via skopeo and pushes a multi-architecture manifest list via ORAS (`iib_publish.py`).
 
 Build settings `opm_version`, `labels`, `arches`, and `binary_image` are read **only** from the IIB build metadata file (default `.iib-build-metadata.json` in the build context). Override the path with the `IIB_BUILD_METADATA_FILE_PATH` parameter.
 
