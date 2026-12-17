@@ -236,6 +236,8 @@ class Publisher:
             return True
         if actual == previous:
             return False
+        if actual is None:
+            return False  # tag was deleted — allow retry
         raise RuntimeError(f"Conflicting descriptor at {ref}: expected {desc}, got {actual}")
 
     def _publish_tag(self, ref: str, path: Path, desc: dict, previous: dict | None) -> None:

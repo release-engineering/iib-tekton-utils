@@ -260,12 +260,12 @@ def test_publish_verified_bytes_in_metadata_order_and_log_before_first_tag(
 
 
 @pytest.mark.parametrize("tag", [COMMIT, IMAGE])
-@pytest.mark.parametrize("outcome", ["applied", "absent", "previous", "conflict"])
+@pytest.mark.parametrize("outcome", ["applied", "absent", "previous", "deleted", "conflict"])
 def test_lost_tag_write_resolves_before_retry(registry, tmp_path, tag, outcome):
     other = json.dumps({"schemaVersion": 2, "mediaType": LIST, "manifests": []}).encode()
     other_digest = descriptor(other, LIST)["digest"]
     registry.manifests[other_digest] = other
-    if outcome == "previous":
+    if outcome in ("previous", "deleted"):
         registry.tags[tag] = other_digest
     pub = publisher(registry)
     pub.preflight()
@@ -274,7 +274,7 @@ def test_lost_tag_write_resolves_before_retry(registry, tmp_path, tag, outcome):
         if ref != tag:
             return
         registry.after_write = None
-        if outcome == "absent":
+        if outcome in ("absent", "deleted"):
             del registry.tags[ref]
         if outcome in ("previous", "conflict"):
             registry.tags[ref] = other_digest
@@ -290,7 +290,7 @@ def test_lost_tag_write_resolves_before_retry(registry, tmp_path, tag, outcome):
     else:
         digest = pub.publish(children, tmp_path, {})
         assert registry.tags[COMMIT] == registry.tags[IMAGE] == digest
-    assert registry.writes.count(tag) == (2 if outcome in ("absent", "previous") else 1)
+    assert registry.writes.count(tag) == (2 if outcome in ("absent", "previous", "deleted") else 1)
 
 
 def test_same_tag_written_once(registry, tmp_path):
