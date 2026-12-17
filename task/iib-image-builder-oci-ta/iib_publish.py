@@ -328,6 +328,10 @@ class Publisher:
 
         record["digest"] = digest
         logger.info("IIB_PUBLICATION_RECORD %s", json.dumps(record, separators=(",", ":")))
+        if len(self.tags) > 1:
+            # A conflict on the second tag must be detected before the first write.
+            for tag in self.tags:
+                self._tag_matches(tag, desc, initial_tags[tag])
         for tag in self.tags:
             self._publish_tag(tag, path, desc, initial_tags[tag])
         for tag in self.tags:
