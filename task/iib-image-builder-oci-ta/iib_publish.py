@@ -108,7 +108,7 @@ class Publisher:
         files = [authfile] if isinstance(authfile, str) else authfile or []
         self.authfile, self.auth_scope = _auth_source(repository, files)
         self.skopeo_auth = ["--authfile", self.authfile] if self.authfile else []
-        self._fresh = False
+        self._initial_tags: dict[str, dict | None] = {}
 
     def _oras(self, command: str, action: str, *options: str) -> bytes:
         args = ["oras", command, action, "--plain-http=false"]
@@ -149,7 +149,7 @@ class Publisher:
                 or not desc.get("mediaType")
             ):
                 raise RegistryError(f"Incomplete manifest descriptor for {ref}")
-            return desc
+            return {key: desc[key] for key in ("digest", "size", "mediaType")}
 
         # ORAS maps any HTTP 404 to ErrNotFound. Confirm with a GET accepting all
         # image types and require a Distribution error for this exact manifest.
@@ -174,13 +174,9 @@ class Publisher:
         return _descriptor(raw, json.loads(raw)["mediaType"])
 
     def preflight(self) -> None:
-        self._fresh = False
-        for ref in self.tags:
-            if _retry(self._resolve, ref) is not None:
-                raise RuntimeError(
-                    f"Destination {ref} already exists. Check its original run record."
-                )
-        self._fresh = True
+        """Record the tags this run may update once its images pass verification."""
+        self._initial_tags.clear()
+        self._initial_tags = {ref: _retry(self._resolve, ref) for ref in self.tags}
 
     def _upload_child(self, child: dict) -> None:
         directory = Path(child["directory"])
@@ -232,27 +228,29 @@ class Publisher:
         )
         _check_descriptor(json.loads(response), desc, ref)
 
-    def _tag_matches(self, ref: str, desc: dict) -> bool:
+    def _tag_matches(self, ref: str, desc: dict, previous: dict | None = None) -> bool:
         actual = _retry(self._resolve, ref)
-        if actual is None:
+        if actual == desc:
+            return True
+        if actual == previous:
             return False
-        if any(actual.get(key) != desc[key] for key in ("digest", "size", "mediaType")):
-            raise RuntimeError(f"Conflicting descriptor at {ref}: expected {desc}, got {actual}")
-        return True
+        raise RuntimeError(f"Conflicting descriptor at {ref}: expected {desc}, got {actual}")
 
-    def _publish_tag(self, ref: str, path: Path, desc: dict) -> None:
+    def _publish_tag(self, ref: str, path: Path, desc: dict, previous: dict | None) -> None:
         for attempt in range(ATTEMPTS):
-            if self._tag_matches(ref, desc):
+            if self._tag_matches(ref, desc, previous):
                 return
             try:
                 self._push(ref, path, desc)
             except RegistryError as exc:
                 # A lost response can occur after the registry has committed the tag.
-                if self._tag_matches(ref, desc):
+                if self._tag_matches(ref, desc, previous):
                     return
                 if attempt == ATTEMPTS - 1:
                     raise
-                logger.warning("Tag %s still absent after push error, retrying: %s", ref, exc)
+                logger.warning(
+                    "Tag %s still at its preflight value after push error, retrying: %s", ref, exc
+                )
                 time.sleep(2**attempt)
                 continue
             if not self._tag_matches(ref, desc):
@@ -261,9 +259,9 @@ class Publisher:
 
     def publish(self, children: list[dict], scratch: Path, provenance: dict) -> str:
         """Publish once, after a successful preflight and the coordinator's worker join."""
-        if not self._fresh:
-            raise RuntimeError("Fresh publication requires a successful tag preflight")
-        self._fresh = False
+        if not self._initial_tags:
+            raise RuntimeError("Publication requires a successful tag preflight")
+        initial_tags, self._initial_tags = self._initial_tags, {}
         descriptors = [c["descriptor"] for c in children]
         arches = []
         for d in descriptors:
@@ -318,7 +316,7 @@ class Publisher:
         record["digest"] = digest
         logger.info("IIB_PUBLICATION_RECORD %s", json.dumps(record, separators=(",", ":")))
         for tag in self.tags:
-            self._publish_tag(tag, path, desc)
+            self._publish_tag(tag, path, desc, initial_tags[tag])
         for tag in self.tags:
             if not self._tag_matches(tag, desc):
                 raise RegistryError(f"Verified manifest list is missing from final tag {tag}")

@@ -26,11 +26,13 @@ def descriptor(raw, media):
     }
 
 
-def child(tmp_path, arch, **platform):
+def child(tmp_path, arch, *, created="2026-01-01T00:00:00Z", **platform):
     folder = tmp_path / arch
     folder.mkdir()
     platform = {"architecture": arch, "os": "linux", **platform}
-    config = json.dumps({**platform, "rootfs": {"type": "layers", "diff_ids": []}}).encode()
+    config = json.dumps(
+        {**platform, "created": created, "rootfs": {"type": "layers", "diff_ids": []}}
+    ).encode()
     config_descriptor = descriptor(config, CONFIG)
     (folder / config_descriptor["digest"][7:]).write_bytes(config)
     raw = json.dumps(
@@ -127,14 +129,45 @@ def publisher(registry, image=IMAGE, authfiles=None):
     return Publisher(image, "abc123", authfiles or str(registry.authfile))
 
 
-def test_preflight_refuses_an_existing_manifest(registry):
-    raw = json.dumps({"mediaType": MANIFEST}).encode()
-    digest = descriptor(raw, MANIFEST)["digest"]
-    registry.manifests[digest] = raw
-    registry.tags[IMAGE] = digest
-    with pytest.raises(RuntimeError, match="release"):
-        publisher(registry).preflight()
-    assert not registry.writes
+@pytest.mark.parametrize("existing", [(COMMIT,), (IMAGE,), (COMMIT, IMAGE)])
+@pytest.mark.parametrize("same_build_bytes", [True, False])
+def test_new_run_reuses_destination_tags(registry, tmp_path, existing, same_build_bytes):
+    first = publisher(registry)
+    first.preflight()
+    original = child(tmp_path, "amd64")
+    previous = first.publish([original], tmp_path, {})
+    registry.tags = dict.fromkeys(existing, previous)
+    registry.writes.clear()
+
+    rerun = publisher(registry)
+    rerun.preflight()
+    retry_dir = tmp_path / "retry"
+    retry_dir.mkdir()
+    rebuilt = (
+        original if same_build_bytes else child(retry_dir, "amd64", created="2026-01-02T00:00:00Z")
+    )
+    digest = rerun.publish([rebuilt], retry_dir, {})
+    assert (digest == previous) == same_build_bytes
+    assert registry.tags == {COMMIT: digest, IMAGE: digest}
+    expected_writes = [tag for tag in (COMMIT, IMAGE) if tag not in existing or digest != previous]
+    assert registry.writes == [f"{REPO}@{digest}", *expected_writes]
+
+
+def test_existing_tag_changed_after_preflight_is_preserved(registry, tmp_path):
+    original = child(tmp_path, "amd64")
+    pub = publisher(registry)
+    pub.preflight()
+    old_digest = pub.publish([original], tmp_path, {})
+    rerun = publisher(registry)
+    rerun.preflight()
+    other = original["descriptor"]["digest"]
+    registry.tags[COMMIT] = other
+    registry.writes.clear()
+
+    with pytest.raises(RuntimeError, match="abc123"):
+        rerun.publish([child(tmp_path, "arm64")], tmp_path, {})
+    assert registry.tags == {COMMIT: other, IMAGE: old_digest}
+    assert COMMIT not in registry.writes and IMAGE not in registry.writes
 
 
 @pytest.mark.parametrize("error", ["unexpected status 404", "denied", "fetching token: not found"])
@@ -184,8 +217,13 @@ def test_publish_verified_bytes_in_metadata_order_and_log_before_first_tag(
 
 
 @pytest.mark.parametrize("tag", [COMMIT, IMAGE])
-@pytest.mark.parametrize("outcome", ["applied", "absent", "conflict"])
+@pytest.mark.parametrize("outcome", ["applied", "absent", "previous", "conflict"])
 def test_lost_tag_write_resolves_before_retry(registry, tmp_path, tag, outcome):
+    other = json.dumps({"schemaVersion": 2, "mediaType": LIST, "manifests": []}).encode()
+    other_digest = descriptor(other, LIST)["digest"]
+    registry.manifests[other_digest] = other
+    if outcome == "previous":
+        registry.tags[tag] = other_digest
     pub = publisher(registry)
     pub.preflight()
 
@@ -195,11 +233,8 @@ def test_lost_tag_write_resolves_before_retry(registry, tmp_path, tag, outcome):
         registry.after_write = None
         if outcome == "absent":
             del registry.tags[ref]
-        if outcome == "conflict":
-            other = json.dumps({"schemaVersion": 2, "mediaType": LIST, "manifests": []}).encode()
-            digest = descriptor(other, LIST)["digest"]
-            registry.manifests[digest] = other
-            registry.tags[ref] = digest
+        if outcome in ("previous", "conflict"):
+            registry.tags[ref] = other_digest
         raise subprocess.TimeoutExpired("oras", 30)
 
     registry.after_write = lose_response
@@ -212,7 +247,7 @@ def test_lost_tag_write_resolves_before_retry(registry, tmp_path, tag, outcome):
     else:
         digest = pub.publish(children, tmp_path, {})
         assert registry.tags[COMMIT] == registry.tags[IMAGE] == digest
-    assert registry.writes.count(tag) == (2 if outcome == "absent" else 1)
+    assert registry.writes.count(tag) == (2 if outcome in ("absent", "previous") else 1)
 
 
 def test_same_tag_written_once(registry, tmp_path):
