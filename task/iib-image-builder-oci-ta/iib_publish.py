@@ -144,7 +144,7 @@ class Publisher:
             if (
                 not isinstance(desc, dict)
                 or not DIGEST.fullmatch(str(desc.get("digest", "")))
-                or type(desc.get("size")) is not int
+                or not isinstance(desc.get("size"), int)
                 or desc["size"] <= 0
                 or not desc.get("mediaType")
             ):
