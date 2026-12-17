@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 # ---------------------------------------------------------------------------
 # Module loading
@@ -42,6 +43,11 @@ _load_multi_arch_builder()
 # ---------------------------------------------------------------------------
 # Common fixtures
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def task():
+    return yaml.safe_load(TASK_YAML_PATH.read_text())
 
 
 @pytest.fixture()

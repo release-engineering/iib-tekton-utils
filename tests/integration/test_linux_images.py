@@ -21,8 +21,28 @@ builder = importlib.import_module("multi-arch-builder")
 )
 class LinuxCatalogImages(unittest.TestCase):
     def test_four_exports_and_directory_mode_failure(self):
+        self.check_catalog_images()
+
+    @unittest.skipUnless(
+        os.environ.get("IIB_TEST_TEKTON_OVERLAY") == "1",
+        "requires the Task build-step security context",
+    )
+    def test_task_overlay(self):
+        self.assertEqual(os.environ["STORAGE_DRIVER"], "overlay")
+        self.assertEqual(os.geteuid(), 0)
+        status = dict(
+            line.split(":", 1)
+            for line in Path("/proc/self/status").read_text().splitlines()
+            if ":" in line
+        )
+        caps = int(status["CapBnd"], 16)
+        self.assertFalse(caps & (1 << 21), "privileged or SYS_ADMIN-enabled test container")
+        self.assertTrue(int(status["CapEff"], 16) & (1 << 31), "the build step requires SETFCAP")
+        self.check_catalog_images(scratch_parent="/var/lib/containers")
+
+    def check_catalog_images(self, scratch_parent=None):
         opm_version = os.environ.get("IIB_TEST_OPM_VERSION", "v1.48.0")
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=scratch_parent) as tmp:
             work = Path(tmp)
             source = work / "source"
             package = source / "configs/sample"
@@ -108,6 +128,8 @@ class LinuxCatalogImages(unittest.TestCase):
                 }
                 store = json.loads(subprocess.check_output(["buildah", "info"], env=env))["store"]
                 self.assertEqual(Path(store["GraphRoot"]), directory / "graph")
+                if scratch_parent:
+                    self.assertEqual(store["GraphDriverName"], "overlay")
                 self.assertFalse(
                     subprocess.check_output(["buildah", "containers", "--quiet"], env=env).strip()
                 )

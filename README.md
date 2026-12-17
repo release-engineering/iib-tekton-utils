@@ -10,7 +10,7 @@ Tekton tasks and supporting tooling for building multi-architecture Operator Ind
 ├── pyproject.toml                        # Project metadata and test dependencies
 ├── task/
 │   └── iib-image-builder-oci-ta/
-│       ├── iib-image-builder-oci-ta.yaml # Tekton Task definition
+│       ├── iib-image-builder-oci-ta.yaml # Tekton Task with a digest-pinned builder
 │       ├── multi-arch-builder.py         # Python orchestration script (runs inside the task)
 │       └── README.md                     # Task-specific usage docs
 └── tests/
@@ -31,9 +31,11 @@ Tekton tasks and supporting tooling for building multi-architecture Operator Ind
 4. Builds container images for each target architecture via `buildah bud`
 5. Creates and pushes a multi-architecture manifest list
 
+The Task prepares the catalog once before building the requested architectures. Workers share a read-only source tree and use private Buildah stores. The coordinator publishes and verifies the complete list by digest before updating public tags. The Task defaults to at most four simultaneous builds and accepts `MAX_PARALLEL_BUILDS` from 1 through 4.
+
 Index build settings come from the IIB build metadata file in the source tree. Tekton parameters (`IMAGE`, `COMMIT_SHA`, `CONTEXT`, `DOCKERFILE`, …) control where and how the build runs.
 
-See [`task/iib-image-builder-oci-ta/README.md`](task/iib-image-builder-oci-ta/README.md) for parameter reference, metadata format, and TaskRun examples.
+PipelineRun retries can reuse the same destination tags. The Task guide explains tag conflicts, partial publication, and how to recover a specific digest. [Destination tags and retries](task/iib-image-builder-oci-ta/README.md#destination-tags-and-retries)
 
 ---
 
@@ -41,19 +43,13 @@ See [`task/iib-image-builder-oci-ta/README.md`](task/iib-image-builder-oci-ta/RE
 
 ### Prerequisites
 
-- Python 3.9 or later
+- Python 3.12 (the version used by CI)
 - `pip`
 
 ### Install dependencies
 
 ```bash
-pip install pytest pytest-mock pyyaml tenacity
-```
-
-Or, if your `pip` supports the `pyproject.toml` extras syntax:
-
-```bash
-pip install ".[test]"
+python -m pip install -r requirements.txt
 ```
 
 ### Run all tests
@@ -129,18 +125,9 @@ Shared fixtures:
 
 Unit tests exercise environment and metadata parsing, catalog preparation, worker isolation and publication. Run all unit tests with `pytest tests/unit`.
 
-### `tests/tekton/test_iib_image_builder_task.py`
+### `tests/tekton/`
 
-Structural validation of `iib-image-builder-oci-ta.yaml` using `pyyaml`. No Kubernetes or Tekton cluster is needed.
-
-| Test class | What is covered |
-|---|---|
-| `TestTaskStructure` | `apiVersion`, `kind`, `name`, description, annotations, labels |
-| `TestTaskParameters` | Required params (`IMAGE`, `SOURCE_ARTIFACT`), optional defaults including `IIB_BUILD_METADATA_FILE_PATH` |
-| `TestTaskResults` | `IMAGE_DIGEST`, `IMAGE_REF`, `IMAGE_URL` present and described |
-| `TestTaskVolumes` | All five volumes present, `trusted-ca` uses ConfigMap with `optional: true`, others are `emptyDir` |
-| `TestStepTemplate` | Memory limit, CPU request, env vars (`IMAGE`, `COMMIT_SHA`, `IIB_BUILD_METADATA_FILE_PATH`, `CACHE_DIR`), `shared` and `workdir` volume mounts |
-| `TestTaskSteps` | Both steps present, `use-trusted-artifact` references `SOURCE_ARTIFACT`, `build-multi-arch` script invokes the Python builder with `--iib-build-metadata-file-path`, extracts all three results, mounts `varlibcontainers` and `trusted-ca`, runs as root with `SETFCAP`, passes `--ca-bundle`, uses `set -euo pipefail` |
+The structural checks load the checked-in Task YAML and verify that both builder steps use the same immutable image, that builds see read-only source and cache mounts, and that the steps receive the expected provenance and run in order. They run the build step's result-handling script with controlled JSON, including missing results, digest mismatches and failed result writes.
 
 ---
 
@@ -159,7 +146,7 @@ The image is based on `quay.io/konflux-ci/buildah-task` and bundles:
 - `skopeo`, ORAS, `jq`, `python3` and required Python packages
 - `multi-arch-builder.py` and its sibling modules in `/usr/local/bin/`
 
-After a builder change merges to `main`, CI publishes the image and reports its digest in the workflow summary. Use that digest when updating the Task to invoke the new CLI modes.
+After a builder change merges to `main`, CI publishes the image and reports its digest in the workflow summary. A follow-up commit pins that digest in both builder steps of the checked-in Task. Pipelines adopt the release by advancing their Task Git ref to the pin commit. [Release and benchmark procedure](task/iib-image-builder-oci-ta/README.md#release-and-benchmark)
 
 ## Contributing
 
