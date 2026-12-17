@@ -5,34 +5,7 @@ These tests validate the structure, parameters, results, volumes, and step
 configuration of the YAML without requiring a live Kubernetes/Tekton cluster.
 """
 
-from pathlib import Path
-
 import pytest
-import yaml
-
-# ---------------------------------------------------------------------------
-# Load the task YAML once for the entire module
-# ---------------------------------------------------------------------------
-
-TASK_YAML_PATH = (
-    Path(__file__).parent.parent.parent
-    / "task"
-    / "iib-image-builder-oci-ta"
-    / "iib-image-builder-oci-ta.yaml"
-)
-
-
-@pytest.fixture(scope="module")
-def task():
-    """Parse and return the Tekton task YAML as a dict."""
-    assert TASK_YAML_PATH.exists(), f"Task YAML not found at {TASK_YAML_PATH}"
-    with TASK_YAML_PATH.open() as fh:
-        return yaml.safe_load(fh)
-
-
-@pytest.fixture(scope="module")
-def spec(task):
-    return task["spec"]
 
 
 @pytest.fixture(scope="module")
@@ -48,11 +21,6 @@ def results_by_name(spec):
 @pytest.fixture(scope="module")
 def volumes_by_name(spec):
     return {v["name"]: v for v in spec["volumes"]}
-
-
-@pytest.fixture(scope="module")
-def steps_by_name(spec):
-    return {s["name"]: s for s in spec["steps"]}
 
 
 # ---------------------------------------------------------------------------
@@ -214,9 +182,10 @@ class TestStepTemplate:
         for required in ("IMAGE", "COMMIT_SHA", "IIB_BUILD_METADATA_FILE_PATH", "CACHE_DIR"):
             assert required in env_names, f"stepTemplate must expose env var '{required}'"
 
-    def test_step_template_mounts_shared_and_workdir_volumes(self, spec):
-        step_template = spec.get("stepTemplate", {})
-        mount_names = {m["name"] for m in step_template.get("volumeMounts", [])}
+    def test_build_step_has_shared_and_workdir_volumes(self, spec, steps_by_name):
+        mounts = spec.get("stepTemplate", {}).get("volumeMounts", [])
+        mounts = mounts + steps_by_name["build-multi-arch"].get("volumeMounts", [])
+        mount_names = {m["name"] for m in mounts}
         assert "shared" in mount_names
         assert "workdir" in mount_names
 
@@ -301,9 +270,10 @@ class TestTaskSteps:
         assert "--iib-build-metadata-file-path" in script
         assert "IIB_BUILD_METADATA_FILE_PATH" in script
 
-    def test_build_step_sets_metadata_file_path_env(self, steps_by_name):
+    def test_build_step_sets_metadata_file_path_env(self, spec, steps_by_name):
         step = steps_by_name["build-multi-arch"]
-        env_names = {e["name"] for e in step.get("env", [])}
+        env = spec.get("stepTemplate", {}).get("env", []) + step.get("env", [])
+        env_names = {e["name"] for e in env}
         assert "IIB_BUILD_METADATA_FILE_PATH" in env_names
 
     def test_trusted_artifact_step_has_image(self, steps_by_name):

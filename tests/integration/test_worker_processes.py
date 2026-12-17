@@ -186,23 +186,27 @@ def fixture_child(arch):
 
 
 @pytest.mark.parametrize("limit", [1, 2])
-def test_sigterm_to_coordinator_stops_workers_before_publication(tmp_path, limit):
+def test_sigterm_to_build_step_stops_workers_before_publication(task, tmp_path, limit):
     import multi_arch_builder as mab
 
     task_dir = Path(mab.__file__).parent
+    step = next(s for s in task["spec"]["steps"] if s["name"] == "build-multi-arch")
     (tmp_path / "Dockerfile").write_text("FROM scratch")
+    script = step["script"].replace(
+        "/usr/local/bin/multi-arch-builder.py", str(Path(__file__).resolve())
+    )
     env = {
         **os.environ,
         "PYTHONPATH": str(task_dir) + os.pathsep + os.environ.get("PYTHONPATH", ""),
         "TASKRUN_UID": "run",
         "SOURCE_ARTIFACT": "oci:example.test/source@sha256:" + "c" * 64,
         "LIMIT": str(limit),
+        "IIB_BUILD_METADATA_FILE_PATH": "metadata.json",
     }
+    # The venv interpreter also needs to be used by the step's python3 invocation.
+    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
     with subprocess.Popen(
-        [sys.executable, __file__, "--build-prepared"],
-        cwd=tmp_path,
-        env=env,
-        start_new_session=True,
+        ["bash", "-c", script], cwd=tmp_path, env=env, start_new_session=True
     ) as proc:
         try:
             deadline = time.monotonic() + 10
