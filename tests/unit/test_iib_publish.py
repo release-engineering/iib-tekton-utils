@@ -161,21 +161,56 @@ def test_new_run_reuses_destination_tags(registry, tmp_path, existing, same_buil
     assert caplog.messages[-1] == f"Verified destination tags {COMMIT}, {IMAGE} at {digest}"
 
 
-def test_existing_tag_changed_after_preflight_is_preserved(registry, tmp_path):
+def test_tags_with_different_initial_digests_can_be_updated(registry, tmp_path):
+    both = publisher(registry)
+    both.preflight()
+    first = both.publish([child(tmp_path, "amd64")], tmp_path, {})
+    commit_only = publisher(registry, COMMIT)
+    commit_only.preflight()
+    second = commit_only.publish([child(tmp_path, "arm64")], tmp_path, {})
+    assert first != second
+    assert registry.tags == {COMMIT: second, IMAGE: first}
+
+    rerun = publisher(registry)
+    rerun.preflight()
+    digest = rerun.publish([child(tmp_path, "s390x")], tmp_path, {})
+    assert digest not in (first, second)
+    assert registry.tags == {COMMIT: digest, IMAGE: digest}
+
+
+@pytest.mark.parametrize("changed_tag", [COMMIT, IMAGE])
+def test_conflict_after_preflight_blocks_both_tag_writes(registry, tmp_path, changed_tag):
     original = child(tmp_path, "amd64")
     pub = publisher(registry)
     pub.preflight()
-    old_digest = pub.publish([original], tmp_path, {})
+    pub.publish([original], tmp_path, {})
     rerun = publisher(registry)
     rerun.preflight()
-    other = original["descriptor"]["digest"]
-    registry.tags[COMMIT] = other
+    registry.tags[changed_tag] = original["descriptor"]["digest"]
+    tags_before_publish = registry.tags.copy()
     registry.writes.clear()
 
-    with pytest.raises(RuntimeError, match="abc123"):
+    with pytest.raises(RuntimeError, match=f"Conflicting descriptor at {changed_tag}"):
         rerun.publish([child(tmp_path, "arm64")], tmp_path, {})
-    assert registry.tags == {COMMIT: other, IMAGE: old_digest}
+    assert registry.tags == tags_before_publish
     assert COMMIT not in registry.writes and IMAGE not in registry.writes
+
+
+def test_image_tag_is_rechecked_after_commit_tag_write(registry, tmp_path):
+    built = child(tmp_path, "amd64")
+    other_digest = built["descriptor"]["digest"]
+    pub = publisher(registry)
+    pub.preflight()
+
+    def change_image_tag(ref):
+        if ref == COMMIT:
+            registry.tags[IMAGE] = other_digest
+
+    registry.after_write = change_image_tag
+    with pytest.raises(RuntimeError, match=f"Conflicting descriptor at {IMAGE}"):
+        pub.publish([built], tmp_path, {})
+    assert COMMIT in registry.writes and IMAGE not in registry.writes
+    assert registry.tags[IMAGE] == other_digest
 
 
 @pytest.mark.parametrize("error", ["unexpected status 404", "denied", "fetching token: not found"])
