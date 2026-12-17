@@ -115,6 +115,7 @@ def build_platforms(platforms, limit, build, *, cancel=None):
                         active[pool.submit(build, arch)] = arch
         except BaseException:
             if cancel is not None:
+                logger.warning("Stopping architecture workers before publication")
                 cancel()
             raise
     return [completed[arch] for arch in platforms]
@@ -299,6 +300,7 @@ def parallel_recipe(config, authfile, run):
     resolved = {}
     for kind, ref in inputs:
         if ref not in resolved:
+            logger.info("Checking base image %s for the requested architectures", ref)
             cmd = ["skopeo", "inspect", "--raw", "--tls-verify=true"]
             if authfile:
                 cmd.extend(["--authfile", authfile])
@@ -454,6 +456,7 @@ def build_attempt(
 
     iidfile = work / "image.id"
     tag = f"{config.image_name}-{arch}"
+    logger.info("[linux/%s] Building image with Buildah", arch)
     execute(
         build_command(config, arch, tag, iidfile, pinned_args), f"build for {arch} failed", 3600
     )
@@ -463,6 +466,7 @@ def build_attempt(
     built = time.monotonic()
     output = work / "export"
     output.mkdir()
+    logger.info("[linux/%s] Exporting the built image with Skopeo", arch)
     execute(
         [
             "skopeo",
@@ -478,9 +482,13 @@ def build_attempt(
         f"export {arch}",
         3600,
     )
+    logger.info("[linux/%s] Verifying exported layers and image configuration", arch)
     image, child = exported_image(output, image_id, arch, check_cancelled)
     exported = time.monotonic()
     if inventory:
+        logger.info(
+            "[linux/%s] Checking the catalog and cache against the prepared inventory", arch
+        )
         container = execute(
             ["buildah", "from", "--pull=never", "--arch", arch, image_id],
             f"open built {arch} image",
@@ -515,11 +523,15 @@ def build_attempt(
                 )
         finally:
             execute(["buildah", "rm", container], f"remove verification container for {arch}")
+        logger.info(
+            "[linux/%s] Verified catalog and cache in %.2fs", arch, time.monotonic() - exported
+        )
     logger.info(
-        "%s build %.2fs, export %.2fs, filesystem verification %.2fs",
+        "[linux/%s] Image ready for publication "
+        "(build %.2fs, export and verification %.2fs, total %.2fs)",
         arch,
         built - start,
         exported - built,
-        time.monotonic() - exported,
+        time.monotonic() - start,
     )
     return child

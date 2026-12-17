@@ -176,6 +176,7 @@ class Publisher:
     def preflight(self) -> None:
         """Record the tags this run may update once its images pass verification."""
         self._initial_tags.clear()
+        logger.info("Checking destination tags %s before the build", ", ".join(self.tags))
         self._initial_tags = {ref: _retry(self._resolve, ref) for ref in self.tags}
 
     def _upload_child(self, child: dict) -> None:
@@ -184,6 +185,7 @@ class Publisher:
         ref = f"{self.repository}@{desc['digest']}"
         local = (directory / "manifest.json").read_bytes()
         _check_descriptor(_descriptor(local, MANIFEST), desc, ref)
+        logger.info("[linux/%s] Uploading image to %s", desc["platform"]["architecture"], ref)
         _retry(
             _run,
             [
@@ -239,12 +241,22 @@ class Publisher:
     def _publish_tag(self, ref: str, path: Path, desc: dict, previous: dict | None) -> None:
         for attempt in range(ATTEMPTS):
             if self._tag_matches(ref, desc, previous):
+                logger.info("Skipping tag write for %s (already at %s)", ref, desc["digest"])
                 return
+            logger.info(
+                "%s tag %s at %s (attempt %d of %d)",
+                "Creating" if previous is None else "Updating",
+                ref,
+                desc["digest"],
+                attempt + 1,
+                ATTEMPTS,
+            )
             try:
                 self._push(ref, path, desc)
             except RegistryError as exc:
                 # A lost response can occur after the registry has committed the tag.
                 if self._tag_matches(ref, desc, previous):
+                    logger.info("Confirmed tag %s at %s after push error", ref, desc["digest"])
                     return
                 if attempt == ATTEMPTS - 1:
                     raise
@@ -304,6 +316,7 @@ class Publisher:
         ref = f"{self.repository}@{digest}"
         path = scratch / "manifest-list.json"
         path.write_bytes(raw)
+        logger.info("Uploading and verifying manifest list %s for %s", ref, ", ".join(arches))
         _retry(self._push, ref, path, desc)
         if _retry(self._manifest, ref, MANIFEST_LIST, "--output", "-") != raw:
             raise ValueError(f"Remote manifest list does not match the verified bytes at {ref}")
@@ -320,4 +333,5 @@ class Publisher:
         for tag in self.tags:
             if not self._tag_matches(tag, desc):
                 raise RegistryError(f"Verified manifest list is missing from final tag {tag}")
+        logger.info("Verified destination tags %s at %s", ", ".join(self.tags), digest)
         return digest

@@ -515,10 +515,19 @@ class MultiArchBuilder:
             raise IIBError("Dockerfile validation failed")
         start = time.monotonic()
         inventory = prepare_catalog(self.config, generate_cache_locally)
-        logger.info("Prepared catalog in %.2fs", time.monotonic() - start)
+        if inventory:
+            logger.info(
+                "Prepared %d catalog entries and %d cache entries in %.2fs",
+                len(inventory["configs"]),
+                len(inventory["cache"]),
+                time.monotonic() - start,
+            )
+        else:
+            logger.info("Skipped catalog and cache preparation for the regenerate-bundle build")
         return inventory
 
     def read_inventory(self):
+        logger.info("Loading the prepared catalog inventory from %s", INVENTORY_PATH)
         with INVENTORY_PATH.open(encoding="utf-8") as stream:
             inventory = json.load(stream)
         expected = set() if self.config.skip_opm_cache else {"configs", "cache"}
@@ -795,6 +804,7 @@ def main():
             if args.ca_bundle:
                 builder._update_ca_trust(args.ca_bundle)
             write_json(INVENTORY_PATH, builder.prepare())
+            logger.info("Saved the build inventory to %s", INVENTORY_PATH)
             return
         results = builder.build_all(args.ca_bundle, prepared=args.build_prepared)
 
