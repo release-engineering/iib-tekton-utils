@@ -131,7 +131,7 @@ def publisher(registry, image=IMAGE, authfiles=None):
 
 @pytest.mark.parametrize("existing", [(COMMIT,), (IMAGE,), (COMMIT, IMAGE)])
 @pytest.mark.parametrize("same_build_bytes", [True, False])
-def test_new_run_reuses_destination_tags(registry, tmp_path, existing, same_build_bytes):
+def test_new_run_reuses_destination_tags(registry, tmp_path, existing, same_build_bytes, caplog):
     first = publisher(registry)
     first.preflight()
     original = child(tmp_path, "amd64")
@@ -139,6 +139,7 @@ def test_new_run_reuses_destination_tags(registry, tmp_path, existing, same_buil
     registry.tags = dict.fromkeys(existing, previous)
     registry.writes.clear()
 
+    caplog.set_level(logging.INFO, logger="iib_publish")
     rerun = publisher(registry)
     rerun.preflight()
     retry_dir = tmp_path / "retry"
@@ -151,6 +152,13 @@ def test_new_run_reuses_destination_tags(registry, tmp_path, existing, same_buil
     assert registry.tags == {COMMIT: digest, IMAGE: digest}
     expected_writes = [tag for tag in (COMMIT, IMAGE) if tag not in existing or digest != previous]
     assert registry.writes == [f"{REPO}@{digest}", *expected_writes]
+    for tag in (COMMIT, IMAGE):
+        if tag in expected_writes:
+            action = "Updating" if tag in existing else "Creating"
+            assert f"{action} tag {tag} at {digest} (attempt 1 of 3)" in caplog.messages
+        else:
+            assert f"Skipping tag write for {tag} (already at {digest})" in caplog.messages
+    assert caplog.messages[-1] == f"Verified destination tags {COMMIT}, {IMAGE} at {digest}"
 
 
 def test_existing_tag_changed_after_preflight_is_preserved(registry, tmp_path):

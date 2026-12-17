@@ -1,6 +1,7 @@
 """Prepare the OPM inputs once and compare their modes with each finished image."""
 
 import json
+import logging
 import os
 import shutil
 import stat
@@ -8,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
+
+logger = logging.getLogger(__name__)
 
 
 def path_uses_directory(path, directories):
@@ -153,6 +156,7 @@ def prepare_catalog(config, generate_cache):
     else:
         generated.mkdir(parents=True)
     os.chmod(generated, 0o755, follow_symlinks=False)
+    logger.info("Normalizing catalog permissions and recording the config inventory")
     configs = _inventory(catalog, normalize=True, preparing=True)
     previous_umask = os.umask(0o022)
     try:
@@ -164,6 +168,7 @@ def prepare_catalog(config, generate_cache):
         )
     finally:
         os.umask(previous_umask)
+    logger.info("Staging the generated OPM cache and checking its permissions")
     cache = _inventory(generated, preparing=True)
     if staged.exists():
         shutil.rmtree(staged)
