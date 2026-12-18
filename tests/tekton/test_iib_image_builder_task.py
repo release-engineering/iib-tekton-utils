@@ -209,10 +209,10 @@ class TestTaskSteps:
             "limits": {"memory": "2Gi"},
         }
 
-    def test_build_multi_arch_retains_build_compute_resources(self, steps_by_name):
+    def test_build_multi_arch_compute_resources(self, steps_by_name):
         resources = steps_by_name["build-multi-arch"]["computeResources"]
         assert resources == {
-            "requests": {"cpu": "1", "memory": "4Gi"},
+            "requests": {"cpu": "2", "memory": "15Gi"},
             "limits": {"memory": "15Gi"},
         }
 

@@ -144,8 +144,8 @@ spec:
         limits:
           memory: 15Gi
         requests:
-          cpu: "1"
-          memory: 4Gi
+          cpu: "2"
+          memory: 15Gi
       workingDir: /var/workdir
       env:
         - name: MAX_PARALLEL_BUILDS
