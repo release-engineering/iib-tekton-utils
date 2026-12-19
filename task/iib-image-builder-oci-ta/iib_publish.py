@@ -144,7 +144,7 @@ class Publisher:
             if (
                 not isinstance(desc, dict)
                 or not DIGEST.fullmatch(str(desc.get("digest", "")))
-                or type(desc.get("size")) is not int
+                or not isinstance(desc.get("size"), int)
                 or desc["size"] <= 0
                 or not desc.get("mediaType")
             ):
@@ -236,6 +236,8 @@ class Publisher:
             return True
         if actual == previous:
             return False
+        if actual is None:
+            return False  # tag was deleted -- allow retry
         raise RuntimeError(f"Conflicting descriptor at {ref}: expected {desc}, got {actual}")
 
     def _publish_tag(self, ref: str, path: Path, desc: dict, previous: dict | None) -> None:
